@@ -5798,5 +5798,10 @@ def task_doctor(
     _run_task_doctor(project_config=project_config, target_path=target_path)
 
 
+from ai_dev_orchestrator.agent.commands import register_agent_commands  # noqa: E402
+
+register_agent_commands(app)
+
+
 if __name__ == "__main__":
     app()

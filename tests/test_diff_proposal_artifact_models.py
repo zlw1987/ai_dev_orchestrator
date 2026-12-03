@@ -1920,6 +1920,23 @@ EXPECTED_COMMANDS = [
     "task-approve",
     "task-continue",
     "task-doctor",
+    # P1-AGENT-1. The agent session: start writes an offline plan, approve
+    # records ONE human decision for the whole bounded session, run supervises
+    # the Pi harness in a disposable copy (AIDO verification, bounded
+    # correction, independent review), accept is the final human decision and
+    # writes only the accepted files to the working tree. No Git write.
+    "agent-start",
+    "agent-approve",
+    "agent-run",
+    "agent-accept",
+    "agent-status",
+    # P1-AGENT-2 (F-3). Reviewer-only session on an existing verified
+    # candidate: start writes an offline review plan, approve records one
+    # fresh human approval, run re-verifies the unchanged candidate and runs
+    # only the reviewer. The implementer is never invoked; no Git write.
+    "agent-review-start",
+    "agent-review-approve",
+    "agent-review-run",
 ]
 
 

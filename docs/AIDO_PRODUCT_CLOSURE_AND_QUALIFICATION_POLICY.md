@@ -506,3 +506,139 @@ non-streaming ~300 s cutoff remains a separate operational backlog item.
 **Still not authorized:** reconstructing a lost historical report; re-running
 or re-reviewing P0-M3-LIVE-1; a general data-loss-prevention framework;
 environment-derived redaction; any live request as part of this amendment.
+
+## 16. P0-CLOSURE release record (2026-11-30) — narrow release exception
+
+> **Appended record. §1–§15 are unchanged.** It records the Product Owner's
+> P0-CLOSURE release decision. It rewrites no historical result.
+
+- **Decision.** The PO explicitly approved promoting the stabilized runtime at
+  `55c4d63f18c9fd4baf86f55cdf5ce1cb53df6fc8` to the official AIDO
+  installation, after ChatGPT's independent evidence review. That review covered:
+  - 127/127 manifest entries;
+  - both approved diffs reconstructed;
+  - the final Cron implementation passing all 22 frozen tests;
+  - 458 installed-package regression tests;
+  - real single-confirmation H2, real FU-A and real FU-B;
+  - the real MiniMax M3 bounded correction.
+- **Narrow release exception.** The P0-FINAL-RELEASE reviewer stage failed with
+  `review_output_budget_exhausted` (gpt-oss-20b). That run
+  `20261125T182640Z-041d8603` **remains terminal and PARTIAL with no valid review
+  packet**. The exception says only that this reviewer failure does not block
+  promotion of the independently accepted stabilization improvements. It does
+  **not** claim that all eight original release criteria passed. The historical
+  reviewer run was not retried.
+- **Promotion performed (2026-11-30).** The previous official runtime
+  (55239e1) was preserved by rename as `AIDO\venv-backup-55239e1`. A fresh
+  install at 55c4d63 passed the installer `check`, and its package files are
+  byte-identical to the accepted candidate `venv-release1-55c4d63`. No inference
+  request was made, and the regression suite was not repeated. Evidence and the
+  rollback commands are in the operator area report `AIDO-p0closure\REPORT.md`.
+- **Milestone.** The supervised single-file Personal Alpha milestone is
+  **closed**.
+- **Active limitation.** Reviewer reliability remains an active product
+  limitation.
+
+## 17. DEC-AGENT-1 (PROPOSED, 2026-11-30; APPROVED by the PO 2026-11-30) — one supervised multi-file agent session
+
+> **Approval record (2026-11-30).** The Product Owner approved, in writing in
+> the P1-AGENT-1 session ("Approve all, run pilot"):
+> 1. DEC-AGENT-1, AG-1 to AG-6 below, as written;
+> 2. the pilot task and scope: the coupon task, editable `shop/pricing.py` and
+>    `shop/receipt.py`, and the one `tests` command profile;
+> 3. transmission of the disposable pilot repository's tracked files to
+>    `minimax-m3` (implementer) and `gpt-oss-20b` (reviewer) at the configured
+>    LiteLLM endpoint over **plaintext HTTP** (not TLS-encrypted);
+> 4. `reasoning_effort: low` for the `gpt-oss-20b` reviewer.
+>
+> **Item 4 superseded (2026-12-01).** In pilot run `20261130T203134Z-44834498`
+> the LiteLLM proxy rejected `reasoning_effort` for `gpt-oss-20b` (HTTP 400
+> `UnsupportedParamsError`); the review was recorded as `provider_error`,
+> terminal, with no retry or fallback. The PO chose to re-run the pilot as a
+> fresh session with the reviewer's `supports_reasoning_effort: false` (no
+> `reasoning_effort` sent, as in the PO's own Pi entry).
+>
+> The approval covers this pilot's disposable repository only. The "still not
+> authorized" list below is unchanged. CLAUDE.md was not edited; a CLAUDE.md
+> sync still needs its own explicit authorization. The session-level approval
+> itself is still typed by the PO at `agent-approve`, and acceptance at
+> `agent-accept`.
+
+> **PROPOSED prospective amendment. NOT IN FORCE until the Product Owner
+> approves it in writing.** §1–§16 are unchanged. The P1-AGENT-1 assignment
+> authorized offline implementation and testing only. This amendment is what a
+> **live** agent session needs, because several standing contracts (CLAUDE.md
+> "current non-goals" and the per-command "do not add" lists) were written for
+> the single-file pipeline and would otherwise forbid it. It does not edit
+> CLAUDE.md; a CLAUDE.md sync needs its own explicit authorization.
+
+Each standing rule below keeps its purpose. The amendment admits one new,
+separately gated path, `agent-start` / `agent-approve` / `agent-run` /
+`agent-accept`, and leaves every existing command unchanged.
+
+| # | Standing rule | Its purpose | Smallest amendment |
+|---|---|---|---|
+| AG-1 | No autonomous model-backed implementer; no agent logic beyond the reviewer role | No model acting without a human-bounded scope | Admit ONE supervised agent session. Its scope is fixed by one human approval of a written plan: task, repository HEAD, exact editable files, fixed command argv list, models, endpoint, budgets and correction bound. It ends at a mandatory human acceptance. The agent loop is the operator's own Pi harness, not AIDO code |
+| AG-2 | Writer: one file, `modify` only | No unreviewed, multi-file or out-of-scope writes | The agent writes only an AIDO-owned disposable copy, so the real repository is untouched while the agent works. Accepting writes the exact accepted post-images of the editable files. Each is bound to its pre-image SHA-256 and to an unchanged, wholly clean HEAD. Still no create, delete, rename or Git write |
+| AG-3 | No command engine; one verification command; no multiple command profiles | No model-chosen command or shell | The agent may run only named profiles of fixed absolute argv from the approved plan, with no shell, no arguments the model can add, a minimal environment, a timeout and an output cap. It runs them in the disposable copy. Controlled invocation, not a sandbox |
+| AG-4 | No fixer / review-fix loop (except ALPHA-2B's one human round) | No unbounded self-repair | Allow up to `correction.max_rounds` (≤ 3) correction rounds inside the approved session. They trigger only on AIDO's own failed verification, are fed only AIDO-observed facts, and need no per-round human approval. A stall, deadline, provider error or scope violation is terminal |
+| AG-5 | The reviewer sends only one diff; the reviewer client is AIDO's | Minimal source disclosure | The approved plan discloses that both models may read the tracked files of the disposable copy read-only (the reviewer optionally, `tools: none`). The reviewer runs through the same Pi harness, with streaming, read-only tools and an explicit reasoning level. Its final reply is still parsed by the **unchanged** strict `ModelReviewResult` parser: rejected, never repaired. At most 2 attempts: the second only after a completed-but-unusable reply, never after a stall |
+| AG-6 | Model calls only behind four gated commands | No ambient model access | Add `agent-run`. It needs a recorded, plan-bound approval (60-min TTL, consumed once by an exclusive create), both `--transmit-approved-source` and `--real-agent`, and `AIDO_LITELLM_BASE_URL` matching the configured endpoint authority, both at approval and at run time |
+
+**Not claimed:**
+- that the guard extension, Pi or the launched commands are a sandbox. The guard
+  is an in-process policy layer that also records an audit log. AIDO's
+  post-session scope check (against the baseline manifest) and its own
+  verification are the authority;
+- that AIDO's deadline stops backend inference;
+- that the material sent is secret-free.
+
+**Still not authorized:** an agent session against a real AMAX or production
+repository; file creation, deletion or rename; Git writes; automatic acceptance;
+a fallback or second implementer model; unlimited rounds; a shell tool.
+
+## 18. DEC-AGENT-2 (PROPOSED, 2026-12-02; APPROVED by the PO 2026-12-02) — reviewer-only session on a verified candidate
+
+> **Approval record (2026-12-02).** The Product Owner approved, in writing in
+> the P1-AGENT-2 session ("Approve all three"):
+> 1. DEC-AGENT-2, AG-7 to AG-10 below, as written;
+> 2. live acceptance A: a reviewer-only session on P1-AGENT-1 Run 3 with
+>    `qwen3.8-27b` as reviewer (the implementer is not invoked), transmitting
+>    the run's task, complete diff and fresh verification output, with
+>    read-only access to the fresh candidate copy, to the configured LiteLLM
+>    endpoint over **plaintext HTTP** (not TLS-encrypted);
+> 3. live acceptance B: the stock-reservations task on the disposable
+>    `pilot-b` repository (editable `inventory/errors.py`, `inventory/store.py`,
+>    `inventory/report.py`; the one `tests` command profile; up to 2
+>    correction rounds), transmitting its tracked files to `qwen3.8-27b`
+>    (implementer) and `minimax-m3` (reviewer) at the same endpoint over
+>    plaintext HTTP.
+>
+> Each live run still needs the PO's own interactive approval at the terminal
+> (`approve`, `transmit`, `plaintext`) and, for B, the PO's own acceptance
+> decision. §1–§17 are unchanged, including DEC-AGENT-1 and its approval
+> record. CLAUDE.md is not edited; a CLAUDE.md sync needs its own explicit
+> authorization.
+
+DEC-AGENT-1 admits ONE model-calling agent command, `agent-run`, and places the
+independent review inside the approved session (AG-5, AG-6). P1-AGENT-2 F-3
+needs a review of an existing, verified candidate **without** invoking the
+implementer again. That is a new model-calling command, so it needs this
+amendment. Everything else in P1-AGENT-2 (R-1, R-2, R-3, F-4, F-5, the Qwen
+`thinking_format`) tightens existing behaviour inside DEC-AGENT-1 and needs no
+contract change.
+
+| # | Standing rule | Its purpose | Smallest amendment |
+|---|---|---|---|
+| AG-7 | Model calls only behind the gated commands; the review belongs to the approved session (AG-5/AG-6) | No ambient model access; no source sent without a bound human approval | Add `agent-review-start` (offline plan), `agent-review-approve` (one fresh interactive approval: `approve`, `transmit`, and `plaintext` for http) and `agent-review-run` (`--transmit-approved-source --real-agent`). The review plan is bound by SHA-256 to the run's exact task, plan, config, result, baseline manifest, candidate pre/post-images, complete diff and verification record. The approval has a 60-min TTL and is consumed once by an exclusive create. The base URL must match the endpoint authority at approval and at run |
+| AG-8 | A verification result is evidence only for what was verified | No inherited verification | Before anything is sent, `agent-review-run` rebuilds a fresh disposable copy from the run's baseline plus the candidate post-images, runs the run's own approved verification argv there (controlled invocation, not a sandbox), and checks that no tracked file changed. Anything else transmits nothing. A changed candidate refuses: it never inherits an earlier verification or review |
+| AG-9 | A human decision is final and is never rewritten | Historical integrity | A review-only session writes only under `<run>/reviews/<id>/`; the run's result, original review, acceptance decision and apply records are never modified. For a run awaiting acceptance, a valid review-only result is shown and bound (by digest) at `agent-accept`. For a decided run it is **advisory evidence only** |
+| AG-10 | Reviewer independence (AG-5) | The review must come from a different model | The reviewer must differ from the run's implementer (re-validated). It may equal an earlier reviewer (a second opinion). Prior reviews are never sent to it. The unchanged strict `ModelReviewResult` parser, at most 2 attempts and "a stall is terminal" apply unchanged |
+
+**Not claimed:** that the re-verification, the guard or Pi is a sandbox; that
+AIDO's deadline stops backend inference; that the material sent is
+secret-free; that a review-only result changes a recorded decision.
+
+**Still not authorized:** everything in §17's list; re-running the implementer
+from a review session; a review of an unverified or changed candidate;
+automatic acceptance from any review verdict; a fallback reviewer.
