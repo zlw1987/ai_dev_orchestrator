@@ -43,7 +43,7 @@ from ai_dev_orchestrator.agent.config import AgentSessionConfig, Budgets, ModelR
 from ai_dev_orchestrator.agent.workspace import is_inside, sha256_bytes
 
 GUARD_SOURCE = Path(__file__).with_name("pi_guard.js")
-POLICY_SCHEMA = "aido-agent-guard-policy.v1"
+POLICY_SCHEMA = "aido-agent-guard-policy.v2"
 PROVIDER_ID = "aido"
 KEY_ENV_NAME = "AIDO_LITELLM_API_KEY"
 
@@ -289,6 +289,8 @@ def build_guard_policy(
     budgets: Budgets,
     audit_log: Path,
     commands: bool,
+    create_paths: list[str] | None = None,
+    create_protected_paths: list[str] | None = None,
 ) -> dict:
     from ai_dev_orchestrator.verification.runner import (
         FORBIDDEN_ENV_NAME_FRAGMENTS,
@@ -307,12 +309,17 @@ def build_guard_policy(
                 "max_output_bytes": p.max_output_bytes,
                 "description": p.description,
             }
+            if p.parameters is not None:
+                profiles[cid]["parameters"] = p.parameters.model_dump(mode="json")
+    implementer = role == "implementer"
     return {
         "schema": POLICY_SCHEMA,
         "role": role,
         "workspace_root": str(workspace_root),
         "allowed_tools": allowed_tools,
-        "editable_paths": editable if role == "implementer" else [],
+        "editable_paths": editable if implementer else [],
+        "create_paths": list(create_paths or []) if implementer else [],
+        "create_protected_paths": list(create_protected_paths or []) if implementer else [],
         "commands": profiles,
         "child_env_names": child_env_names,
         "max_tool_calls": budgets.max_tool_calls,
@@ -442,9 +449,13 @@ def run_pi_session(
 ) -> HarnessOutcome:
     """Launch Pi once and supervise it to a terminal outcome.
 
-    ``progress`` (optional) receives a one-line heartbeat every
-    ``progress_interval_seconds``: elapsed time, turns, tool executions and
-    seconds since the last event. Observable facts only."""
+    ``progress`` (optional) receives one line per observed tool start, tool
+    result worth reporting (a command's exit code, a blocked or failed tool)
+    and finished model reply (P1-DAILY-1), plus a heartbeat every
+    ``progress_interval_seconds``: elapsed time, turns, tool executions,
+    seconds since the last event and since the last tool activity. Observable
+    facts only: no model text or reasoning is printed, and arriving stream
+    events are never described as progress."""
     evidence_dir.mkdir(parents=True, exist_ok=True)
     events_path = evidence_dir / "events.jsonl"
     stderr_path = evidence_dir / "stderr.txt"
@@ -489,6 +500,7 @@ def run_pi_session(
             "events": 0, "turns": 0, "assistant": 0, "tools": {}, "tool_errors": 0, "blocked": 0,
             "stop": None, "error": None, "in": 0, "out": 0, "usage_seen": False,
             "retries": 0, "compactions": 0, "session_id": None, "settled": False, "final_text": "",
+            "last_tool": started,
         }
         killed_reason: str | None = None
         last_event = time.monotonic()
@@ -502,7 +514,8 @@ def run_pi_session(
                     try:
                         progress(
                             f"still running: {now - started:.0f} s elapsed, turns {state['turns']}, "
-                            f"tool executions {sum(state['tools'].values())}, last event {now - last_event:.0f} s ago"
+                            f"tool executions {sum(state['tools'].values())}, last event {now - last_event:.0f} s ago, "
+                            f"last tool activity {now - state['last_tool']:.0f} s ago"
                         )
                     except Exception:  # noqa: BLE001 - reporting must never break supervision
                         pass
@@ -530,6 +543,13 @@ def run_pi_session(
                 except ValueError:
                     continue
                 _absorb(event, state)
+                if progress is not None:
+                    try:
+                        line = describe_event(event, state)
+                        if line:
+                            progress(f"+{time.monotonic() - started:.0f}s {line}")
+                    except Exception:  # noqa: BLE001 - reporting must never break supervision
+                        pass
 
         killed = False
         if killed_reason is not None:
@@ -630,7 +650,10 @@ def _absorb(event: dict, state: dict) -> None:
                 state["out"] += int(usage.get("output") or 0)
             # Only the LAST assistant message counts as the final answer.
             state["final_text"] = _assistant_text(message)
+    elif kind == "tool_execution_start":
+        state["last_tool"] = time.monotonic()
     elif kind == "tool_execution_end":
+        state["last_tool"] = time.monotonic()
         name = str(event.get("toolName"))
         state["tools"][name] = state["tools"].get(name, 0) + 1
         if event.get("isError"):
@@ -641,6 +664,72 @@ def _absorb(event: dict, state: dict) -> None:
         state["compactions"] += 1
     elif kind == "agent_settled":
         state["settled"] = True
+
+
+def _result_text(result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            return str(block.get("text", ""))
+    return ""
+
+
+def describe_event(event: dict, state: dict) -> str | None:
+    """One concise, observable progress line for a Pi event, or None.
+
+    Facts only: which tool ran on what, a command's exit code, a blocked or
+    failed tool, a finished model reply with its stop reason and reported
+    output tokens. Never model text, never reasoning."""
+    kind = event.get("type")
+    if kind == "tool_execution_start":
+        name = str(event.get("toolName"))
+        args = event.get("args") if isinstance(event.get("args"), dict) else {}
+        if name == COMMAND_TOOL:
+            target = str(args.get("command_id", ""))
+            extra = args.get("args")
+            if isinstance(extra, list) and extra:
+                target += " " + " ".join(str(a) for a in extra[:6])
+        elif isinstance(args.get("path"), str):
+            target = args["path"]
+        elif isinstance(args.get("pattern"), str):
+            target = "pattern " + repr(args["pattern"][:60])
+        else:
+            target = ""
+        return f"tool {name} {target[:200]}".rstrip()
+    if kind == "tool_execution_end":
+        name = str(event.get("toolName"))
+        result = event.get("result")
+        text = _result_text(result)
+        if "AIDO policy:" in text:
+            reason = text[text.index("AIDO policy:"):].splitlines()[0]
+            return f"tool {name} BLOCKED: {reason[:200]}"
+        if name == COMMAND_TOOL:
+            details = result.get("details") if isinstance(result, dict) else None
+            if isinstance(details, dict):
+                if details.get("timedOut"):
+                    return "command result: TIMED OUT (observed)"
+                if "exitCode" in details:
+                    return f"command result: exit {details.get('exitCode')} (observed)"
+        if event.get("isError"):
+            return f"tool {name} returned an error"
+        return None
+    if kind == "message_end":
+        message = event.get("message") or {}
+        if message.get("role") != "assistant":
+            return None
+        usage = message.get("usage") or {}
+        tokens = usage.get("output") or 0
+        return (
+            f"turn {state['turns']}: model reply ended (stop reason {message.get('stopReason')}"
+            + (f", output tokens {tokens}" if tokens else ", output tokens not reported")
+            + ")"
+        )
+    if kind == "auto_retry_start":
+        return "Pi reported an automatic retry (AIDO disables these; recorded)"
+    if kind == "compaction_start":
+        return "Pi reported a context compaction (AIDO disables these; recorded)"
+    return None
 
 
 def _read_audit(path: Path) -> list[dict]:

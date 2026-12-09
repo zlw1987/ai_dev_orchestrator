@@ -962,6 +962,14 @@ EXPECTED_COMMANDS = [
     "agent-review-start",
     "agent-review-approve",
     "agent-review-run",
+    # P1-DAILY-1 (DEC-AGENT-3, AG-14; APPROVED 2026-12-04). agent-do runs the existing
+    # start -> approve -> run -> accept lifecycle in one terminal session (every
+    # human decision is still typed); agent-init writes a reusable project config
+    # (no credential); agent-projects lists them; agent-check is read-only.
+    "agent-do",
+    "agent-init",
+    "agent-projects",
+    "agent-check",
 ]
 
 

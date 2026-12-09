@@ -12,7 +12,15 @@ The scenario lives next to this copy of the script as ``scenario.json``:
 Each invocation consumes the next step for its role (counted in
 ``counter-<role>.txt``). A step may contain:
 
-    writes:      {relative path: new text}   applied in cwd (the session copy)
+    writes:      {relative path: new text}   applied in cwd (the session copy),
+                 each with an "allowed write" guard audit record and, as the
+                 real v3 guard records after Pi's tool_result, a successful
+                 "write_result" with the SHA-256 of the bytes written
+    failed_writes: [relative path, ...]      an ALLOWED write whose tool then
+                 failed: "allowed" + "write_result" is_error true, no file
+    generate:    {relative path: text}       written WITHOUT an audit record
+                 (a file a command generated, or changed after a write;
+                 applied after ``writes`` and ``failed_writes``)
     final_text:  last assistant message text
     stop:        last assistant stopReason (default "stop")
     sleep:       seconds to sleep before emitting anything (stall simulation)
@@ -96,10 +104,36 @@ def main() -> int:
     emit({"type": "session", "version": 3, "id": session_id, "cwd": os.getcwd()})
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
-    for rel, text in (step.get("writes") or {}).items():
+    for n, (rel, text) in enumerate((step.get("writes") or {}).items()):
         target = Path(os.getcwd(), *rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="")
+        # As the real guard records an allowed write (P1-DAILY-1 reads it to
+        # tell the agent's own new files from generated ones).
+        call_id = f"call_w{n}"
+        write_audit({"seq": 10 + n, "event": "tool_call", "tool": "write", "decision": "allowed", "path": rel,
+                     "tool_call_id": call_id})
+        data = target.read_bytes()
+        write_audit({"seq": 10 + n, "event": "write_result", "tool": "write", "path": rel, "tool_call_id": call_id,
+                     "is_error": False, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
         emit({"type": "tool_execution_end", "toolName": "write", "isError": False, "result": {}})
+    for n, rel in enumerate(step.get("failed_writes") or []):
+        # Allowed by the guard, but the tool itself failed (e.g. an edit of a
+        # file that does not exist): nothing written.
+        call_id = f"call_f{n}"
+        write_audit({"seq": 50 + n, "event": "tool_call", "tool": "edit", "decision": "allowed", "path": rel,
+                     "op": "create_scope", "tool_call_id": call_id})
+        write_audit({"seq": 50 + n, "event": "write_result", "tool": "edit", "path": rel, "tool_call_id": call_id,
+                     "is_error": True, "sha256": None, "size": None})
+        emit({"type": "tool_execution_start", "toolName": "edit", "args": {"path": rel}})
+        emit({"type": "tool_execution_end", "toolName": "edit", "isError": True, "result": {}})
+    for rel, text in (step.get("generate") or {}).items():
+        # A file that appears WITHOUT the agent's write tool (as a command would
+        # generate it): no audit record.
+        target = Path(os.getcwd(), *rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="")
     if step.get("terminate"):
         write_audit({"seq": 2, "event": "tool_call", "decision": "blocked", "terminate": True, "reason": "budget"})
     message = {

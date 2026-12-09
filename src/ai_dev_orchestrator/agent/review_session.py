@@ -261,7 +261,10 @@ def render_review_plan(plan: dict) -> str:
         f"CANDIDATE  task: {ctx['task_title']}",
         f"  implemented by {ctx['implementer_model']} ({ctx['correction_rounds_used']} correction round(s)); the implementer is NOT invoked again",
         f"  baseline HEAD {s['baseline_head']}",
-        *(f"  - {p}  {v['pre_sha256'][:12]} -> {v['post_sha256'][:12]}" for p, v in s["candidate"].items()),
+        *(
+            f"  - {p}  " + (f"{v['pre_sha256'][:12]} -> " if v.get("pre_sha256") else "NEW FILE -> ") + v["post_sha256"][:12]
+            for p, v in s["candidate"].items()
+        ),
         f"  diff SHA-256 {s['diff_sha256']}",
         f"  original verification {s['verification']['label']}: passed (output {s['verification']['output_sha256'][:12]})",
         f"  original review: {ctx['original_review']['status']} ({ctx['original_review']['model']})"

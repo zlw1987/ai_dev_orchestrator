@@ -14,22 +14,30 @@ Exit codes:
   3 cancelled.
 - ``agent-review-run``: 0 a valid review, 1 refused, 2 the review session ran
   but produced no valid review (re-verification failed, reviewer unavailable).
+- ``agent-do`` (P1-DAILY-1): start + approve + run + accept in one terminal
+  session for a configured project; its exit code is that of the step where
+  it stopped (approve 3 cancelled / 0 rejected; run 2 not acceptable; accept
+  as ``agent-accept``).
+- ``agent-init`` / ``agent-check``: 0 written / ready, 1 refused / not ready.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import typer
 
 from ai_dev_orchestrator.agent import run_dir as rd
+from ai_dev_orchestrator.agent import projects as pj
 from ai_dev_orchestrator.agent.session import (
     AgentSessionRefused,
     accept_session,
     approve_session,
     run_session,
     start_session,
+    start_session_text,
     status_text,
 )
 
@@ -53,6 +61,41 @@ def _require_terminal() -> None:
         raise typer.Exit(1)
 
 
+def _read_task_interactively() -> bytes:
+    _echo("Describe the development task in plain language. Finish with a line containing only '.':")
+    lines: list[str] = []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if line.strip() == ".":
+            break
+        lines.append(line)
+    return ("\n".join(lines).strip() + "\n").encode("utf-8")
+
+
+def _choose_project() -> Path:
+    rows = [r for r in pj.list_projects() if r["valid"]]
+    if not rows:
+        raise pj.ProjectError("project_missing", "no configured project; create one with agent-init")
+    for i, r in enumerate(rows, 1):
+        _echo(f"  {i}. {r['name']}  ({r['workspace']}; {r['implementer']} -> {r['reviewer']})")
+    answer = input("Project number or name: ").strip()
+    if answer.isdigit() and 1 <= int(answer) <= len(rows):
+        return Path(rows[int(answer) - 1]["path"])
+    return pj.project_path(answer)
+
+
+def _accept_exit(answer: str) -> None:
+    if answer == "cancelled":
+        raise typer.Exit(3)
+    if answer == "apply_refused":
+        raise typer.Exit(1)
+    if answer in ("accept_unverified", "apply_partial"):
+        raise typer.Exit(2)
+
+
 def register_agent_commands(app: typer.Typer) -> None:
     from ai_dev_orchestrator.agent.review_session import (
         approve_review,
@@ -63,13 +106,22 @@ def register_agent_commands(app: typer.Typer) -> None:
 
     @app.command("agent-start", short_help="Start an agent session: prove the repo and write its plan (offline).")
     def agent_start(
-        agent_config: Path = typer.Option(..., "--agent-config", exists=True, dir_okay=False, help="Agent-session YAML."),
-        task_file: Path = typer.Option(..., "--task-file", exists=True, dir_okay=False, help="The task, as UTF-8 text."),
+        agent_config: Path = typer.Option(None, "--agent-config", exists=True, dir_okay=False, help="Agent-session YAML."),
+        task_file: Path = typer.Option(None, "--task-file", exists=True, dir_okay=False, help="The task, as UTF-8 text."),
+        project: str = typer.Option(None, "--project", help="A configured project name (agent-init), instead of --agent-config."),
+        task: str = typer.Option(None, "--task", help="The task text itself, instead of --task-file."),
     ) -> None:
         """Offline. Reads no credential and contacts no model."""
+        if (agent_config is None) == (project is None) or (task_file is None) == (task is None):
+            typer.echo("REFUSED [usage]: pass exactly one of --agent-config/--project and one of --task-file/--task.", err=True)
+            raise typer.Exit(1)
         try:
-            run = start_session(agent_config, task_file)
-        except (AgentSessionRefused, rd.RunDirError) as exc:
+            config_path = agent_config if agent_config is not None else pj.project_path(project)
+            if task_file is not None:
+                run = start_session(config_path, task_file)
+            else:
+                run = start_session_text(config_path, task.encode("utf-8"))
+        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError) as exc:
             _refused(exc)
         _echo(f"Agent session created: {run}")
         _echo(status_text(run))
@@ -115,12 +167,7 @@ def register_agent_commands(app: typer.Typer) -> None:
         except (AgentSessionRefused, rd.RunDirError) as exc:
             _refused(exc)
         _echo(f"stage: {rd.derive_stage(run_dir)}")
-        if answer == "cancelled":
-            raise typer.Exit(3)
-        if answer == "apply_refused":
-            raise typer.Exit(1)
-        if answer in ("accept_unverified", "apply_partial"):
-            raise typer.Exit(2)
+        _accept_exit(answer)
 
     @app.command("agent-status", short_help="Show an agent session's (or review's) stage, result and next command (read-only).")
     def agent_status(
@@ -179,3 +226,125 @@ def register_agent_commands(app: typer.Typer) -> None:
         _echo(review_status_text(review_dir))
         if result["status"] != "reviewed":
             raise typer.Exit(2)
+
+    @app.command("agent-do", short_help="Daily workflow: pick a project, type a task, approve, run, review the result, accept.")
+    def agent_do(
+        project: str = typer.Option(None, "--project", help="Configured project name or config path (asked when omitted)."),
+        task: str = typer.Option(None, "--task", help="The task text (typed interactively when omitted)."),
+        task_file: Path = typer.Option(None, "--task-file", exists=True, dir_okay=False, help="Or read the task from a file."),
+        transmit_approved_source: bool = typer.Option(False, "--transmit-approved-source", help="Consent to send repository source to the approved models."),
+        real_agent: bool = typer.Option(False, "--real-agent", help="Consent to run the real harness and models."),
+    ) -> None:
+        """One terminal session over the SAME steps and gates as agent-start,
+        agent-approve, agent-run and agent-accept: the plan is shown and needs
+        your typed approval (approve, transmit, plaintext for http) before
+        anything is sent, and nothing reaches your repository unless you type
+        'accept' at the end. Interrupting leaves a normal run directory that
+        agent-status / agent-accept can continue."""
+        if not (transmit_approved_source and real_agent):
+            typer.echo("REFUSED [consent_flags_missing]: pass both --transmit-approved-source and --real-agent.", err=True)
+            raise typer.Exit(1)
+        if task is not None and task_file is not None:
+            typer.echo("REFUSED [usage]: pass at most one of --task and --task-file.", err=True)
+            raise typer.Exit(1)
+        _require_terminal()
+        try:
+            config_path = pj.project_path(project) if project else _choose_project()
+            if task is not None:
+                task_bytes = task.encode("utf-8")
+            elif task_file is not None:
+                task_bytes = task_file.read_bytes()
+            else:
+                task_bytes = _read_task_interactively()
+            run = start_session_text(config_path, task_bytes)
+            _echo(f"\nAgent session created: {run}\n")
+            answer = approve_session(run, ask=input, out=_echo)
+            if answer != "approve":
+                raise typer.Exit(3 if answer == "cancelled" else 0)
+            result = run_session(run, out=_echo)
+            _echo("")
+            if not result["acceptable"]:
+                _echo(status_text(run))
+                raise typer.Exit(2)
+            _echo("The session produced a verified candidate. Final decision:\n")
+            answer = accept_session(run, ask=input, out=_echo)
+            _echo(f"stage: {rd.derive_stage(run)}   (run directory: {run})")
+        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError) as exc:
+            _refused(exc)
+        _accept_exit(answer)
+
+    @app.command("agent-init", short_help="Create a reusable agent project (offline; writes one config file, no credential).")
+    def agent_init(
+        name: str = typer.Option(..., "--name", help="Project name (lowercase letters, digits, - and _)."),
+        workspace: Path = typer.Option(..., "--workspace", exists=True, file_okay=False, help="The repository (canonical absolute path)."),
+        python: Path = typer.Option(..., "--python", exists=True, dir_okay=False, help="Absolute python.exe that runs the project's tests."),
+        test_runner: str = typer.Option(..., "--test-runner", help="unittest or pytest."),
+        endpoint: str = typer.Option(..., "--endpoint", help="Endpoint AUTHORITY scheme://host:port[/base] (must equal AIDO_LITELLM_BASE_URL)."),
+        editable: list[str] = typer.Option(..., "--editable", help="Editable scope: an exact tracked file, or dir/ for every tracked file under it. Repeatable."),
+        create: list[str] = typer.Option([], "--create", help="Where NEW files may be created: dir/ or an exact new path. Repeatable."),
+        tests_dir: str = typer.Option("tests", "--tests-dir", help="The tests directory (repo-relative)."),
+        implementer: str = typer.Option("minimax-m3", "--implementer", help="minimax-m3 (recommended), qwen3.8-27b or gpt-oss-20b."),
+        reviewer: str = typer.Option("qwen3.8-27b", "--reviewer", help="qwen3.8-27b (recommended), minimax-m3 or gpt-oss-20b."),
+        max_rounds: int = typer.Option(2, "--max-rounds", help="Total correction budget (0-3)."),
+        review_correction: bool = typer.Option(True, "--review-correction/--no-review-correction", help="Let a valid changes_requested review trigger a correction round."),
+        allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Acknowledge a plaintext http endpoint (still typed again at every approval)."),
+        node: Path = typer.Option(None, "--node", help="node.exe (default: the one on PATH)."),
+        pi_cli_js: Path = typer.Option(None, "--pi-cli-js", help="Pi's cli.js (default: the npm global install)."),
+        runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories go (default: %LOCALAPPDATA%\\AIDO\\agent-runs\\<name>)."),
+        force: bool = typer.Option(False, "--force", help="Replace an existing project of this name."),
+    ) -> None:
+        """Offline. Writes %LOCALAPPDATA%\\AIDO\\agent-projects\\<name>.yaml after validating it."""
+        try:
+            node_exe = str(node) if node else pj.default_node()
+            pi_cli = str(pi_cli_js) if pi_cli_js else pj.default_pi_cli()
+            if not node_exe or not pi_cli:
+                raise pj.ProjectError("harness_missing", "node or Pi's cli.js was not found; pass --node and --pi-cli-js")
+            cfg = pj.build_project_config(
+                workspace=os.path.realpath(workspace),
+                python=str(python.resolve()),
+                test_runner=test_runner,
+                tests_dir=tests_dir,
+                editable=list(editable),
+                create=list(create),
+                implementer=implementer,
+                reviewer=reviewer,
+                endpoint=endpoint,
+                allow_insecure_http=allow_insecure_http,
+                node=node_exe,
+                pi_cli_js=pi_cli,
+                tools_bin_dir=pj.default_tools_bin(),
+                runs_root=str(runs_root) if runs_root else str(Path(os.environ.get("LOCALAPPDATA") or Path.home(), "AIDO", "agent-runs", name)),
+                max_rounds=max_rounds,
+                on_review="auto" if review_correction else "off",
+            )
+            path = pj.write_project(name, cfg, force=force)
+        except pj.ProjectError as exc:
+            _refused(exc)
+        _echo(f"Project '{name}' written: {path}")
+        _echo("Check it with:  ai-dev-orchestrator agent-check --project " + name)
+        _echo("Then work with: ai-dev-orchestrator agent-do --project " + name + " --transmit-approved-source --real-agent")
+
+    @app.command("agent-projects", short_help="List configured agent projects.")
+    def agent_projects() -> None:
+        rows = pj.list_projects()
+        if not rows:
+            _echo(f"No projects under {pj.PROJECTS_ROOT}. Create one with agent-init.")
+            return
+        for r in rows:
+            if r["valid"]:
+                _echo(f"{r['name']:<20} {r['implementer']} -> {r['reviewer']}   {r['workspace']}")
+            else:
+                _echo(f"{r['name']:<20} INVALID: {r['error']}")
+
+    @app.command("agent-check", short_help="Check that a project is ready to run (read-only; never reads the key's value).")
+    def agent_check(project: str = typer.Option(..., "--project", help="Project name or config path.")) -> None:
+        try:
+            path = pj.project_path(project)
+        except pj.ProjectError as exc:
+            _refused(exc)
+        ok, lines = pj.check_project(path, dict(os.environ))
+        for line in lines:
+            _echo(line)
+        _echo("READY" if ok else "NOT READY")
+        if not ok:
+            raise typer.Exit(1)

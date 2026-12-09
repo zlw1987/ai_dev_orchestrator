@@ -66,10 +66,18 @@ class WorkspaceObservation:
 
 
 def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
-    """Prove a wholly clean, supported workspace and list its tracked files."""
+    """Prove a wholly clean, supported workspace and list its tracked files.
+
+    The accepted 5F2C read-only gates run in their one safe order: worktree
+    root and HEAD, configuration gate, then the index (listed once here, then
+    proven simple), then whole-tree cleanliness. Editable entries are resolved
+    separately (:func:`resolve_editable`)."""
     from ai_dev_orchestrator.file_editing.writer import (
         WorkspaceWriteRefusedError,
-        _run_git_preflight,
+        _prove_clean_worktree,
+        _prove_simple_index,
+        _prove_supported_git_configuration,
+        _prove_worktree_root_and_head,
     )
     from ai_dev_orchestrator.workspace import (
         GitAdapterError,
@@ -95,14 +103,21 @@ def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
         raise AgentWorkspaceRefused("runs_root_overlaps_workspace", "runs_root must be outside the workspace")
     try:
         git = resolve_git_executable(workspace_root=root)
-        # The full writer preflight (worktree root, HEAD, config gate, index
-        # gate, whole-tree cleanliness) once; the index rows below then prove
-        # every other editable path is an ordinary stage-0 tracked file.
-        _run_git_preflight(root, config.editable_paths[0], git_executable=git)
-        head = run_fixed_git_operation("rev_parse_head", git_executable=git, workspace_root=root).stdout.strip()
+        # The writer preflight's gates in their safe order (5F2C-FU1): metadata,
+        # config gate, index, and only then working-tree content. The index
+        # gate needs one tracked path; the first listed entry serves, and the
+        # rows below prove every tracked path is an ordinary stage-0 file.
+        _prove_worktree_root_and_head(root, git_executable=git)
+        _prove_supported_git_configuration(root, git_executable=git)
         entries = parse_ls_files_stage(
             run_fixed_git_operation("ls_files_stage", git_executable=git, workspace_root=root).stdout
         )
+        probe = next((e.path for e in entries if e.mode in ("100644", "100755")), None)
+        if probe is None:
+            raise AgentWorkspaceRefused("workspace_empty", "the repository tracks no ordinary file")
+        _prove_simple_index(root, probe, git_executable=git)
+        _prove_clean_worktree(root, git_executable=git)
+        head = run_fixed_git_operation("rev_parse_head", git_executable=git, workspace_root=root).stdout.strip()
     except WorkspaceWriteRefusedError as exc:
         detail = str(exc).replace(" Nothing was written.", "")
         raise AgentWorkspaceRefused("workspace_git_state_untrusted", detail) from None
@@ -120,26 +135,74 @@ def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
                 f"tracked entry with mode {entry.mode} (symlink/gitlink) is not supported",
             )
         tracked.append(entry.path)
-    tracked_set = set(tracked)
-    for rel in config.editable_paths:
-        if rel not in tracked_set:
-            raise AgentWorkspaceRefused(
-                "editable_not_tracked", f"editable path {rel!r} is not an exact tracked file"
-            )
     return WorkspaceObservation(root=root, git_executable=git, head=head, tracked=tuple(sorted(tracked)))
+
+
+def under(rel: str, entry: str) -> bool:
+    """Whether repo-relative ``rel`` is named by a scope ``entry`` (``dir/`` or exact)."""
+    return rel.startswith(entry) if entry.endswith("/") else rel == entry
+
+
+@dataclass(frozen=True)
+class EditableScope:
+    """The exact editable files a configured scope names at one HEAD."""
+
+    paths: tuple[str, ...]
+    baseline: dict
+    excluded_not_utf8: tuple[str, ...] = ()
+
+
+def resolve_editable(obs: WorkspaceObservation, scope: list[str]) -> EditableScope:
+    """Expand the configured editable scope into exact tracked files.
+
+    An exact entry must be a tracked UTF-8 file (else refused, as before). A
+    ``dir/`` entry (config v2) names every tracked file under it at this HEAD;
+    non-UTF-8 files under it are excluded and listed, never silently editable.
+    The plan records the exact result, so the human approves exact files."""
+    tracked = set(obs.tracked)
+    chosen: list[str] = []
+    excluded: list[str] = []
+    for entry in scope:
+        if entry.endswith("/"):
+            matches = [p for p in obs.tracked if p.startswith(entry)]
+            if not matches:
+                raise AgentWorkspaceRefused("editable_dir_empty", f"editable directory {entry!r} has no tracked file")
+            for rel in matches:
+                if rel in chosen or rel in excluded:
+                    continue
+                if _is_utf8(Path(obs.root, rel).read_bytes()):
+                    chosen.append(rel)
+                else:
+                    excluded.append(rel)
+        else:
+            if entry not in tracked:
+                raise AgentWorkspaceRefused("editable_not_tracked", f"editable path {entry!r} is not an exact tracked file")
+            if not _is_utf8(Path(obs.root, entry).read_bytes()):
+                raise AgentWorkspaceRefused("editable_not_utf8", f"editable file {entry!r} is not UTF-8 text")
+            if entry not in chosen:
+                chosen.append(entry)
+    baseline = {}
+    for rel in chosen:
+        data = Path(obs.root, rel).read_bytes()
+        baseline[rel] = {"sha256": sha256_bytes(data), "size": len(data)}
+    return EditableScope(tuple(chosen), baseline, tuple(sorted(excluded)))
+
+
+def _is_utf8(data: bytes) -> bool:
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 def read_editable_baseline(obs: WorkspaceObservation, editable: list[str]) -> dict[str, dict]:
     """SHA-256 and size of each editable file; each must be UTF-8 text."""
-    out: dict[str, dict] = {}
-    for rel in editable:
-        data = Path(obs.root, rel).read_bytes()
-        try:
-            data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise AgentWorkspaceRefused("editable_not_utf8", f"editable file {rel!r} is not UTF-8 text") from None
-        out[rel] = {"sha256": sha256_bytes(data), "size": len(data)}
-    return out
+    return resolve_editable(obs, editable).baseline
+
+
+def tracked_in_create_scope(obs_tracked, create_paths: list[str]) -> list[str]:
+    return sorted(p for p in obs_tracked if any(under(p, e) for e in create_paths))
 
 
 def copy_tracked_files(obs: WorkspaceObservation, destinations: list[Path]) -> dict[str, dict]:
@@ -160,13 +223,25 @@ _IGNORED_DIR_NAMES = {"__pycache__", ".pytest_cache"}
 
 @dataclass
 class FileChange:
+    """One candidate file. ``kind`` is ``modify`` (an editable tracked file) or
+    ``create`` (P1-DAILY-1: a new file in the create scope; ``pre_sha256`` is
+    None and ``pre_size`` 0). Records written before P1-DAILY-1 carry no kind
+    and are modifications."""
+
     path: str
-    pre_sha256: str
+    pre_sha256: str | None
     post_sha256: str
     pre_size: int
     post_size: int
     added_lines: int = 0
     removed_lines: int = 0
+    kind: str = "modify"
+
+    def to_json(self) -> dict:
+        data = dict(self.__dict__)
+        if self.kind == "modify":
+            data.pop("kind")  # byte-compatible with released records
+        return data
 
 
 @dataclass
@@ -176,28 +251,66 @@ class ChangeSet:
     untracked_new_files: list[str] = field(default_factory=list)
     ignored_cache_files: int = 0
     diff_text: str = ""
+    # P1-DAILY-1: new files inside the create scope whose final bytes are NOT
+    # what the implementer's own successful write/edit left (generated by a
+    # command, or changed by one after the agent wrote it): reported, never
+    # applied. ``changed_after_agent_write`` (R-DAILY-1) is the subset the
+    # implementer did write successfully before something changed it.
+    generated_in_create_scope: list[str] = field(default_factory=list)
+    changed_after_agent_write: list[str] = field(default_factory=list)
 
     @property
     def changed_paths(self) -> list[str]:
         return [c.path for c in self.changes]
 
     def to_json(self) -> dict:
-        return {
-            "changes": [c.__dict__ for c in self.changes],
+        data = {
+            "changes": [c.to_json() for c in self.changes],
             "scope_violations": self.scope_violations,
             "untracked_new_files": self.untracked_new_files,
             "ignored_cache_files": self.ignored_cache_files,
             "diff_sha256": sha256_bytes(self.diff_text.encode("utf-8")),
         }
+        if any(c.kind == "create" for c in self.changes) or self.generated_in_create_scope:
+            data["created_files"] = [c.path for c in self.changes if c.kind == "create"]
+            data["generated_in_create_scope"] = self.generated_in_create_scope
+        if self.changed_after_agent_write:
+            data["changed_after_agent_write"] = self.changed_after_agent_write
+        return data
+
+
+def _creatable_name(rel: str) -> bool:
+    parts = rel.split("/")
+    return not rel.endswith(".pyc") and not any(p in _IGNORED_DIR_NAMES for p in parts)
 
 
 def detect_changes(
-    session_root: Path, baseline_root: Path, manifest: dict[str, dict], editable: list[str]
+    session_root: Path,
+    baseline_root: Path,
+    manifest: dict[str, dict],
+    editable: list[str],
+    *,
+    create_paths: list[str] | None = None,
+    agent_written: dict[str, str] | None = None,
+    max_created_files: int = 0,
+    max_created_file_bytes: int = 0,
 ) -> ChangeSet:
-    """Compare the session copy with the baseline manifest."""
+    """Compare the session copy with the baseline manifest.
+
+    A new file becomes a ``create`` candidate change only when it is inside
+    ``create_paths`` AND its final bytes are exactly what the implementer's own
+    last successful write/edit left (``agent_written``: path -> SHA-256, from
+    the guard's ``write_result`` audit; it can only NARROW what is applied,
+    never widen the configured scope). An allowed but failed write, or a
+    command that generated or later changed the file, does not qualify
+    (R-DAILY-1). Other new files stay reported and are never applied. Too many or too large created files, or a created
+    file that is not UTF-8, are scope violations."""
     result = ChangeSet()
     editable_set = set(editable)
-    diffs: list[str] = []
+    create_paths = create_paths or []
+    written = {_fold(p): digest for p, digest in (agent_written or {}).items()}
+    diffs: list[tuple[str, str]] = []
+    created: list[tuple[str, str, FileChange]] = []
     for rel, meta in sorted(manifest.items()):
         path = session_root.joinpath(*rel.split("/"))
         if not path.is_file():
@@ -216,7 +329,7 @@ def detect_changes(
         except UnicodeDecodeError:
             result.scope_violations.append({"path": rel, "kind": "editable_not_utf8_after_session"})
             continue
-        diffs.append(rendered)
+        diffs.append((rel, rendered))
         result.changes.append(
             FileChange(rel, meta["sha256"], digest, meta["size"], len(data), added, removed)
         )
@@ -234,27 +347,64 @@ def detect_changes(
             if name.endswith(".pyc"):
                 result.ignored_cache_files += 1
                 continue
+            if create_paths and any(under(rel, e) for e in create_paths) and _creatable_name(rel):
+                data = Path(dirpath, name).read_bytes()
+                agent_digest = written.get(_fold(rel))
+                if agent_digest != sha256_bytes(data):
+                    result.generated_in_create_scope.append(rel)
+                    result.untracked_new_files.append(rel)
+                    if agent_digest is not None:
+                        result.changed_after_agent_write.append(rel)
+                    continue
+                if len(data) > max_created_file_bytes:
+                    result.scope_violations.append({"path": rel, "kind": "created_file_too_large", "size": len(data)})
+                    continue
+                try:
+                    rendered, added, removed = file_diff(rel, b"", data, kind="create")
+                except UnicodeDecodeError:
+                    result.scope_violations.append({"path": rel, "kind": "created_not_utf8"})
+                    continue
+                created.append((rel, rendered, FileChange(rel, None, sha256_bytes(data), 0, len(data), added, removed, "create")))
+                continue
             result.untracked_new_files.append(rel)
+    if len(created) > max_created_files:
+        result.scope_violations.append({"path": "(create scope)", "kind": "too_many_created_files", "count": len(created)})
+    else:
+        for rel, rendered, change in created:
+            diffs.append((rel, rendered))
+            result.changes.append(change)
+    result.changes.sort(key=lambda c: c.path)
     result.untracked_new_files.sort()
-    result.diff_text = "".join(diffs)
+    result.generated_in_create_scope.sort()
+    result.changed_after_agent_write.sort()
+    result.diff_text = "".join(text for _rel, text in sorted(diffs))
     return result
 
 
-def file_diff(rel: str, pre: bytes, post: bytes) -> tuple[str, int, int]:
-    """The unified diff of one editable file, exactly as the session renders it.
+def _fold(rel: str) -> str:
+    return rel.lower() if os.name == "nt" else rel
 
-    Raises UnicodeDecodeError for non-UTF-8 content. Used both to build the
-    proposal and to re-derive it from bytes when checking a recorded diff."""
+
+def file_diff(rel: str, pre: bytes, post: bytes, *, kind: str = "modify") -> tuple[str, int, int]:
+    """The unified diff of one candidate file, exactly as the session renders it.
+
+    A ``create`` renders from ``/dev/null`` (an empty new file renders its two
+    header lines only). Raises UnicodeDecodeError for non-UTF-8 content. Used
+    both to build the proposal and to re-derive it from bytes when checking a
+    recorded diff."""
     pre_text = pre.decode("utf-8")
     post_text = post.decode("utf-8")
+    fromfile = "/dev/null" if kind == "create" else f"a/{rel}"
     lines = list(
         difflib.unified_diff(
             pre_text.splitlines(keepends=True),
             post_text.splitlines(keepends=True),
-            fromfile=f"a/{rel}",
+            fromfile=fromfile,
             tofile=f"b/{rel}",
         )
     )
+    if kind == "create" and not lines:
+        lines = [f"--- {fromfile}\n", f"+++ b/{rel}\n"]
     rendered = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
     added = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
     removed = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
@@ -265,8 +415,9 @@ def materialize_candidate(
     dest: Path, baseline_root: Path, manifest: dict[str, dict], post_images: dict[str, bytes]
 ) -> None:
     """Build a fresh copy: every tracked baseline file, with the candidate's
-    post-images overlaid. Every baseline byte is checked against the manifest
-    first, so the copy is exactly "baseline + candidate" by construction."""
+    post-images overlaid, plus the candidate's created files. Every baseline
+    byte is checked against the manifest first, so the copy is exactly
+    "baseline + candidate" by construction."""
     if dest.exists():
         raise AgentWorkspaceRefused("copy_exists", f"{dest.name} already exists; a verification copy is never reused")
     for rel, meta in manifest.items():
@@ -281,6 +432,13 @@ def materialize_candidate(
         target = dest.joinpath(*rel.split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    for rel, data in post_images.items():
+        if rel in manifest:
+            continue
+        target = dest.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "xb") as handle:
+            handle.write(data)
 
 
 def check_copy(copy_root: Path, manifest: dict[str, dict], post_images: dict[str, bytes]) -> dict:
@@ -300,6 +458,8 @@ def check_copy(copy_root: Path, manifest: dict[str, dict], post_images: dict[str
         rel: sha256_bytes(post_images[rel]) if rel in post_images else meta["sha256"]
         for rel, meta in manifest.items()
     }
+    # P1-DAILY-1: the candidate's created files are part of "baseline + candidate".
+    expected.update({rel: sha256_bytes(data) for rel, data in post_images.items() if rel not in manifest})
     mutated: list[dict] = []
     for rel, digest in sorted(expected.items()):
         path = copy_root.joinpath(*rel.split("/"))
@@ -349,6 +509,37 @@ class ApplyResult:
     # AIDO's own temp file of a failed write that could not be removed (it
     # holds no accepted content in place of any file). Normally empty.
     leftover_temp_files: list[str] = field(default_factory=list)
+    # P1-DAILY-1: directories AIDO created for new files (repo-relative).
+    created_dirs: list[str] = field(default_factory=list)
+
+
+def _check_create_target(root: str, rel: str, tracked_folded: set[str]) -> None:
+    """A new file may only be created where nothing exists, under real
+    (non-reparse) directories inside the repository. Never an overwrite."""
+    if _fold(rel) in tracked_folded:
+        raise AgentWorkspaceRefused("create_target_tracked", f"{rel} is a tracked file; a creation never replaces it; nothing applied")
+    target = os.path.join(root, *rel.split("/"))
+    if os.path.lexists(target):
+        raise AgentWorkspaceRefused(
+            "create_target_exists",
+            f"{rel} already exists in your repository (an untracked or ignored file?); AIDO never overwrites "
+            "through a creation; nothing applied",
+        )
+    ancestor = os.path.dirname(target)
+    while not os.path.lexists(ancestor):
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            break
+        ancestor = parent
+    if (
+        not os.path.isdir(ancestor)
+        or os.path.islink(ancestor)
+        or os.path.normcase(os.path.realpath(ancestor)) != os.path.normcase(os.path.abspath(ancestor))
+        or not is_inside(ancestor, root)
+    ):
+        raise AgentWorkspaceRefused(
+            "create_parent_unsafe", f"the directory for {rel} is not a plain directory inside the repository; nothing applied"
+        )
 
 
 def apply_accepted_changes(
@@ -362,32 +553,45 @@ def apply_accepted_changes(
 
     ``post_images`` are the exact bytes the human accepted (already checked
     against the recorded post-image SHA-256). Refuses (writing nothing) unless
-    the repository is still wholly clean at ``bound_head`` and every target
-    still has its pre-image SHA-256. Each file is replaced atomically; there is
-    no rollback (a mid-way OS failure is reported with the files already
-    written, and the human can restore them with Git)."""
+    the repository is still wholly clean at ``bound_head``, every modified
+    target still has its pre-image SHA-256, and every created target does not
+    exist yet (P1-DAILY-1) under plain directories inside the repository.
+    Modified files are replaced atomically; created files are created
+    exclusively (never over an existing file), with any missing directories.
+    There is no rollback (a mid-way OS failure is reported with the files
+    already written, and the human can restore them with Git)."""
     from ai_dev_orchestrator.workspace import parse_status_porcelain, run_fixed_git_operation
 
     obs = observe_workspace(config)
     if obs.head != bound_head:
         raise AgentWorkspaceRefused("head_moved", "the repository HEAD is no longer the bound HEAD; nothing applied")
-    posts: dict[str, bytes] = {}
+    tracked_folded = {_fold(p) for p in obs.tracked}
+    modifies: dict[str, bytes] = {}
+    creates: dict[str, bytes] = {}
     for change in changes:
-        current = Path(obs.root, change.path).read_bytes()
-        if sha256_bytes(current) != change.pre_sha256:
-            raise AgentWorkspaceRefused(
-                "pre_image_mismatch", f"{change.path} no longer has its baseline bytes; nothing applied"
-            )
         post = post_images.get(change.path)
         if post is None or sha256_bytes(post) != change.post_sha256:
             raise AgentWorkspaceRefused(
                 "post_image_mismatch", f"the accepted post-image of {change.path} does not match; nothing applied"
             )
-        posts[change.path] = post
+        if change.kind == "create":
+            _check_create_target(obs.root, change.path, tracked_folded)
+            creates[change.path] = post
+            continue
+        if change.path not in obs.tracked:
+            raise AgentWorkspaceRefused("pre_image_mismatch", f"{change.path} is no longer a tracked file; nothing applied")
+        current = Path(obs.root, change.path).read_bytes()
+        if sha256_bytes(current) != change.pre_sha256:
+            raise AgentWorkspaceRefused(
+                "pre_image_mismatch", f"{change.path} no longer has its baseline bytes; nothing applied"
+            )
+        modifies[change.path] = post
     applied: list[str] = []
+    created_dirs: list[str] = []
     temp: Path | None = None
+    partial_create: Path | None = None
     try:
-        for rel, data in posts.items():
+        for rel, data in modifies.items():
             target = Path(obs.root, rel)
             temp = None
             candidate_temp = target.with_name(f".{target.name}.aido-agent-tmp")
@@ -399,24 +603,43 @@ def apply_accepted_changes(
             os.replace(temp, target)
             temp = None
             applied.append(rel)
+        for rel, data in creates.items():
+            target = Path(obs.root, *rel.split("/"))
+            missing = []
+            parent = target.parent
+            while not parent.exists():
+                missing.append(parent)
+                parent = parent.parent
+            for directory in reversed(missing):
+                directory.mkdir()  # never exist_ok: AIDO records only what it made
+                created_dirs.append(directory.relative_to(obs.root).as_posix())
+            with open(target, "xb") as handle:  # exclusive: never over an existing file
+                partial_create = target
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            partial_create = None
+            applied.append(rel)
     except OSError as exc:
-        # Only AIDO's own, exclusively created temp file of the failed write is
+        # Only AIDO's own, exclusively created file of the failed write is
         # removed; no accepted file already written is touched (no rollback).
         leftover: list[str] = []
-        if temp is not None:
+        for own in (temp, partial_create):
+            if own is None:
+                continue
             try:
-                temp.unlink()
+                own.unlink()
             except FileNotFoundError:
                 pass
             except OSError:
-                leftover.append(temp.relative_to(obs.root).as_posix())
+                leftover.append(own.relative_to(obs.root).as_posix())
         return ApplyResult(
-            applied, f"write failed after {len(applied)} file(s): {type(exc).__name__}", [], leftover
+            applied, f"write failed after {len(applied)} file(s): {type(exc).__name__}", [], leftover, created_dirs
         )
     status = parse_status_porcelain(
         run_fixed_git_operation("status_porcelain", git_executable=obs.git_executable, workspace_root=obs.root).stdout
     )
-    return ApplyResult(applied, None, list(status))
+    return ApplyResult(applied, None, list(status), [], created_dirs)
 
 
 def repository_status(config: AgentSessionConfig) -> list[str]:

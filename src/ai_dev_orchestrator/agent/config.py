@@ -55,11 +55,76 @@ def _absolute(value: str, name: str) -> str:
     return value
 
 
+_FLAG = re.compile(r"^-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(=[A-Za-z0-9_.:-]+)?$")
+_DOTTED = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\.?$")
+
+
+def _repo_relative(item: str, what: str, *, allow_dir: bool) -> str:
+    """An exact repo-relative path with '/' separators; ``dir/`` when allowed."""
+    body = item[:-1] if allow_dir and item.endswith("/") else item
+    if (
+        not body
+        or "\\" in body
+        or body.startswith("/")
+        or ":" in body
+        or any(part in ("", ".", "..") for part in body.split("/"))
+        or any(ch in body for ch in "*?[]\x00")
+        or any(part.lower() == ".git" for part in body.split("/"))
+    ):
+        raise ValueError(
+            f"{what} entry {item!r} must be an exact repo-relative path with '/' separators "
+            "(no glob, no '..', no drive, no .git)" + ("; a trailing '/' names a directory" if allow_dir else "")
+        )
+    return item
+
+
+class CommandParameters(_Strict):
+    """P1-DAILY-1 (AG-12): the arguments the AGENT may append to one profile.
+
+    Not a policy language: one of two fixed argument kinds, a prefix list, an
+    argument count and an exact allow-list of flags. The executable, the fixed
+    ``args``, the working directory and the bounds stay trusted configuration.
+    AIDO's own verification never uses parameters (always the fixed argv).
+
+    - ``pytest_node``: ``path[::name[::name]]`` where ``path`` is an existing
+      repo-relative ``.py`` file or directory under one of ``prefixes``
+      (``dir/`` = anywhere under it, otherwise exact);
+    - ``python_module``: a dotted module/test id (``tests.test_x.TestY.test_z``)
+      equal to, or under, one of ``prefixes`` (``tests.`` = anywhere under it).
+
+    Any argument starting with ``-`` must be EXACTLY one of ``allowed_flags``.
+    """
+
+    kind: Literal["pytest_node", "python_module"]
+    prefixes: list[str] = Field(min_length=1, max_length=20)
+    max_args: int = Field(default=5, ge=1, le=20)
+    allowed_flags: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("allowed_flags")
+    @classmethod
+    def _flags(cls, value: list[str]) -> list[str]:
+        for flag in value:
+            if not _FLAG.fullmatch(flag):
+                raise ValueError(f"allowed_flags entry {flag!r} must be one exact flag such as -x or --tb=short")
+        return value
+
+    @model_validator(mode="after")
+    def _prefixes(self) -> "CommandParameters":
+        for prefix in self.prefixes:
+            if self.kind == "pytest_node":
+                _repo_relative(prefix, "parameters.prefixes", allow_dir=True)
+            elif not _DOTTED.fullmatch(prefix):
+                raise ValueError(f"parameters.prefixes entry {prefix!r} must be a dotted module prefix such as tests. or tests.test_x")
+        return self
+
+
 class CommandProfile(_Strict):
     """One command the agent (and AIDO's verification) may run: a fixed argv.
 
-    There is no shell, no command string, no interpolation, and no argument the
-    model can add: the agent picks a profile by id and nothing else.
+    There is no shell, no command string and no interpolation. Without
+    ``parameters`` the agent picks a profile by id and nothing else; with
+    ``parameters`` (config schema v2 only) it may append a bounded list of
+    arguments of one fixed kind, validated by the guard before launch.
     """
 
     executable: str
@@ -67,6 +132,7 @@ class CommandProfile(_Strict):
     timeout_seconds: int = Field(gt=0, le=3600)
     max_output_bytes: int = Field(default=262_144, gt=0, le=8 * 1024 * 1024)
     description: str = Field(min_length=1, max_length=200)
+    parameters: CommandParameters | None = None
 
     @field_validator("executable")
     @classmethod
@@ -159,14 +225,65 @@ class ReviewerRole(ModelRole):
 
 
 class CorrectionConfig(_Strict):
+    """``max_rounds`` is ONE total budget of implementer correction rounds.
+
+    ``on_review`` (config schema v2 only; P1-DAILY-1, AG-13): ``off`` = only
+    AIDO's failed verification triggers a correction (DEC-AGENT-1 AG-4);
+    ``auto`` = a valid ``changes_requested`` review of a verified candidate may
+    also trigger one, from the SAME budget. Reviewer findings reach the
+    implementer as untrusted advice; the corrected candidate is verified and
+    independently reviewed again; the session still ends at a human decision."""
+
     max_rounds: int = Field(ge=0, le=3)
+    on_review: Literal["off", "auto"] = "off"
+
+
+IGNORED_NAMES = ("__pycache__", ".pytest_cache")
+
+
+class CreateConfig(_Strict):
+    """P1-DAILY-1 (AG-11): where the implementer may CREATE new files.
+
+    ``paths``: ``dir/`` = any new file anywhere under that directory (new
+    sub-directories included); otherwise one exact new file path. A path that
+    is tracked in the repository is never created over (it can only be changed
+    when it is editable). Only files the implementer itself wrote through its
+    write tool become candidate additions; other new files (generated by a
+    command) are reported and never applied."""
+
+    paths: list[str] = Field(min_length=1, max_length=20)
+    max_files: int = Field(default=20, ge=1, le=200)
+    max_file_bytes: int = Field(default=512 * 1024, ge=1, le=4 * 1024 * 1024)
+
+    @field_validator("paths")
+    @classmethod
+    def _paths(cls, value: list[str]) -> list[str]:
+        seen = set()
+        for item in value:
+            _repo_relative(item, "create.paths", allow_dir=True)
+            if any(part in IGNORED_NAMES for part in item.rstrip("/").split("/")) or item.endswith(".pyc"):
+                raise ValueError(f"create.paths entry {item!r} names an ignored cache location")
+            if item.lower() in seen:
+                raise ValueError(f"create.paths entry {item!r} is duplicated")
+            seen.add(item.lower())
+        return value
+
+
+SCHEMA_V1 = "aido-agent-session-config.v1"
+SCHEMA_V2 = "aido-agent-session-config.v2"
 
 
 class AgentSessionConfig(_Strict):
-    schema_: Literal["aido-agent-session-config.v1"] = Field(alias="schema")
+    """Schema v1 is exactly the released P1 contract. Schema v2 (P1-DAILY-1)
+    additionally admits ``editable_paths`` directory entries, ``create``,
+    command ``parameters`` and ``correction.on_review``; a v1 file using any of
+    them is refused, so a v1 config always means the released behaviour."""
+
+    schema_: Literal["aido-agent-session-config.v1", "aido-agent-session-config.v2"] = Field(alias="schema")
     workspace_path: str
     runs_root: str
     editable_paths: list[str] = Field(min_length=1, max_length=50)
+    create: CreateConfig | None = None
     commands: dict[str, CommandProfile]
     verification: VerificationConfig
     harness: HarnessConfig
@@ -187,22 +304,19 @@ class AgentSessionConfig(_Strict):
     def _paths(cls, value: list[str]) -> list[str]:
         seen = set()
         for item in value:
-            if (
-                not item
-                or "\\" in item
-                or item.startswith("/")
-                or ":" in item
-                or any(part in ("", ".", "..") for part in item.split("/"))
-                or any(ch in item for ch in "*?[]")
-            ):
-                raise ValueError(
-                    f"editable_paths entry {item!r} must be an exact repo-relative "
-                    "path with '/' separators (no glob, no '..', no drive)"
-                )
+            _repo_relative(item, "editable_paths", allow_dir=True)
             if item.lower() in seen:
                 raise ValueError(f"editable_paths entry {item!r} is duplicated")
             seen.add(item.lower())
         return value
+
+    @property
+    def is_v2(self) -> bool:
+        return self.schema_ == SCHEMA_V2
+
+    @property
+    def create_paths(self) -> list[str]:
+        return list(self.create.paths) if self.create is not None else []
 
     @field_validator("commands")
     @classmethod
@@ -228,6 +342,20 @@ class AgentSessionConfig(_Strict):
                 "provider.endpoint.scheme is 'http' but provider.allow_insecure_http "
                 "is false; plaintext transport needs an explicit acknowledgement"
             )
+        if not self.is_v2:
+            v2_only = []
+            if any(p.endswith("/") for p in self.editable_paths):
+                v2_only.append("editable_paths directory entries")
+            if self.create is not None:
+                v2_only.append("create")
+            if any(c.parameters is not None for c in self.commands.values()):
+                v2_only.append("commands.*.parameters")
+            if self.correction.on_review != "off":
+                v2_only.append("correction.on_review")
+            if v2_only:
+                raise ValueError(
+                    f"{', '.join(v2_only)} need schema {SCHEMA_V2!r}; {SCHEMA_V1!r} is exactly the released contract"
+                )
         return self
 
 

@@ -642,3 +642,68 @@ secret-free; that a review-only result changes a recorded decision.
 **Still not authorized:** everything in §17's list; re-running the implementer
 from a review session; a review of an unverified or changed candidate;
 automatic acceptance from any review verdict; a fallback reviewer.
+
+## 19. DEC-AGENT-3 (PROPOSED, 2026-12-03; APPROVED by the PO 2026-12-04) — daily development workflow
+
+> **Approval record (2026-12-04).** The Product Owner approved, in writing in
+> the P1-DAILY-1 session ("Approve both"), the one-decision request at the end
+> of this section:
+> 1. DEC-AGENT-3, AG-11 to AG-14 below, as written;
+> 2. the P1-DAILY-1 pilot on the disposable synthetic `ledger` repository, with
+>    the scope and transmission described in the approval request below.
+>
+> Each live run still needs the PO's own interactive approval at the terminal
+> (`approve`, `transmit`, and `plaintext` for http) and the PO's own
+> acceptance decision. Commit, push and promotion of this implementation are
+> **not** part of this approval and need their own PO decision.
+
+> **Prospective amendment.** §1–§18 are unchanged, including DEC-AGENT-1,
+> DEC-AGENT-2 and their approval records. The P1-DAILY-1 assignment authorized
+> offline implementation and testing; this amendment is what a **live** daily
+> session needs. It amends AG-2, AG-3, AG-4 and AG-6 only for configs that opt
+> in with the new schema `aido-agent-session-config.v2`. A `v1` config keeps
+> exactly the DEC-AGENT-1/2 behaviour, and a `v1` file that uses any new field
+> is refused. CLAUDE.md is not edited; a CLAUDE.md sync needs its own explicit
+> authorization. Released run records are not rewritten: a modify-only result
+> serializes as before, and the P1-AGENT-2-era acceptance decisions still
+> recompute to their recorded subject digests.
+
+| # | Amends | Its purpose | Smallest amendment |
+|---|---|---|---|
+| AG-11 | AG-2 (no create) | No unreviewed or out-of-scope writes; no silent overwrite | A `v2` plan may name a **create scope** (`create.paths`: `dir/` or an exact repo-relative path; no `..`, no absolute path, no `.git`, no cache location; at most `max_files` (default 20, ≤ 200) new files of at most `max_file_bytes` (default 512 KiB) each). The plan shows it and the human approves it with the rest of the plan. A new file is a candidate change only if it is (a) inside the create scope, (b) absent from the baseline's tracked files, and (c) written by the implementer's own write/edit tool according to the guard audit. Such a file that is not UTF-8 or exceeds the byte or count limit is a scope violation, which fails the session (terminal, as before). Every other new file (for example one a command generated) is reported as `generated_in_create_scope` or untracked and is **never applied**. Verification, every review and acceptance see the same candidate, including created files and their complete `/dev/null` diffs. Acceptance creates each file exclusively (`O_EXCL`), after the unchanged clean-HEAD and pre-image checks, and refuses (writing nothing) if any target already exists, even an ignored file, or if any parent is not a plain directory. It creates missing directories and records them. A failure part-way is recorded truthfully as `apply_partial`, with what was applied, the reason and any leftover. Still no delete, rename, mode change, Git add or any Git write: new files are left untracked |
+| AG-12 | AG-3 (no arguments the model can add) | No model-chosen program, shell or flag | A command profile may declare `parameters` of exactly one fixed kind: `pytest_node` (paths or node ids under configured prefixes) or `python_module` (dotted unittest ids under configured prefixes), plus at most `max_args` (≤ 20) arguments and an exact list of allowed flags. The guard validates every argument before launch and again inside the tool: a path or node id must be a plain repo-relative path under a configured prefix that exists inside the workspace (no `..`, no absolute path, no drive), a module id must be a plain dotted name under a configured prefix, no control characters, and a flag must equal one of the listed flags exactly (a listed flag may carry a fixed value, such as `--tb=short`). A refused argument runs nothing and is audited. Executable, base argv, cwd, environment, timeout and output cap stay in trusted config. Agent arguments are appended to the fixed argv, with no shell and no general policy language. **AIDO's verification never receives agent arguments**; it runs the configured argv in a fresh copy, as before |
+| AG-13 | AG-4 (rounds only on AIDO's failed verification) | No unbounded self-repair; reviewer findings are not authority | With `correction.on_review: auto` (default `off`), a **valid** `changes_requested` review may start a correction round. It is fed the review as untrusted ADVICE: the implementer may decline a finding, and its response is preserved for the human. The total budget is still `correction.max_rounds` (≤ 3), shared by both triggers. Each corrected candidate is verified again in a fresh copy and reviewed again by the same configured reviewer, which also receives the earlier review and the response as untrusted context. Every candidate, verification and review is kept (`candidates/c<N>`, `review`, `review-c<N>`). If a reviewer-driven round produces no new verified candidate, the previous verified and reviewed candidate stands (recorded as `correction_fallback`), except after a scope violation or an unstable candidate, which fail the session. A reviewer failure (stall, provider error, unusable output, `needs_human_review`) never starts a round. No fallback model, no automatic acceptance; the session still ends at the human decision, which binds the complete review history by digest |
+| AG-14 | AG-6 (the gated commands) | No ambient model access; every human decision typed | Add `agent-do`, one terminal session over the **same** `agent-start` → `agent-approve` → `agent-run` → `agent-accept` code. It needs both `--transmit-approved-source` and `--real-agent` and a terminal, and every human decision (`approve`, `transmit`, `plaintext`, `accept`) is still typed. Add offline `agent-init` (writes one validated project config: no key, no base URL, the endpoint authority typed by the operator with an explicit port), `agent-projects` (list) and read-only `agent-check` (key **presence** only; the base URL is compared, never printed). `agent-start` also accepts `--project` and `--task`. No new model-calling path and no new consent |
+
+**Runtime progress (no contract change).** The run prints observed events
+only: tool starts with their path, command id and arguments; guard blocks with
+the reason; observed command exit codes and timeouts; each model reply's end,
+with the stop reason and the output tokens *if the provider reported them*;
+Pi's retry and compaction notices; and the elapsed time. It never prints model
+text and never treats arriving tokens as progress.
+
+**Approval request (one decision).** The PO is asked to approve, in writing:
+1. DEC-AGENT-3, AG-11 to AG-14, as written;
+2. the P1-DAILY-1 pilot: the disposable synthetic `ledger` repository built
+   by `experiments/p1_daily_pilot/build_pilot.py` (non-production, no AMAX
+   data). Scope: editable `ledger/report.py`; create `ledger/` and `tests/`;
+   the `tests` and `test_one` unittest profiles; 2 correction rounds in total
+   with `on_review: auto`. It transmits that repository's tracked files to
+   `minimax-m3` (implementer) and `qwen3.8-27b` (reviewer) at the configured
+   LiteLLM endpoint, over **plaintext HTTP** if that endpoint is http. The
+   hidden acceptance tests stay outside the repository and are never sent.
+
+Each live run still needs the PO's own interactive approval at the terminal and
+the PO's own acceptance decision.
+
+**Not claimed:** that the guard, Pi or the launched commands are a sandbox;
+that argument validation makes a test command side-effect free; that AIDO's
+deadline stops backend inference; that the material sent is secret-free; that
+a reviewer's or implementer's finding text is correct.
+
+**Still not authorized:** everything in §17's and §18's lists except file
+creation inside an approved create scope; deletion, rename or mode change; Git
+add, commit, push, branch or PR; arguments for AIDO's verification command;
+arbitrary flags or a shell; more than 3 correction rounds; a second or fallback
+model; automatic acceptance; an agent session against a real AMAX or
+production repository.

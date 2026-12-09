@@ -37,7 +37,7 @@ from pathlib import Path
 from ai_dev_orchestrator.agent import run_dir as rd
 from ai_dev_orchestrator.agent.workspace import FileChange, file_diff, sha256_bytes
 
-RESULT_SCHEMAS = ("aido-agent-session-result.v1", "aido-agent-session-result.v2")
+RESULT_SCHEMAS = ("aido-agent-session-result.v1", "aido-agent-session-result.v2", "aido-agent-session-result.v3")
 
 
 class CandidateIntegrityError(Exception):
@@ -146,7 +146,8 @@ def load_candidate(run_dir: Path) -> Candidate:
         raise _fail("result_unsupported", "the session result has an unsupported schema")
     if result.get("run_id") != plan.get("run_id") or result.get("plan_sha256") != inputs.plan_sha256:
         raise _fail("result_mismatch", "the session result does not bind this session plan")
-    v2 = result["schema"].endswith(".v2")
+    v2 = not result["schema"].endswith(".v1")  # v2 and v3 (P1-DAILY-1)
+    v3 = result["schema"].endswith(".v3")
     if v2 and (result.get("task_sha256") != inputs.task_sha256 or result.get("agent_config_sha256") != inputs.config_sha256):
         raise _fail("result_mismatch", "the session result does not bind this task and config")
     if result.get("status") != "verified" or result.get("acceptable") is not True:
@@ -164,7 +165,11 @@ def load_candidate(run_dir: Path) -> Candidate:
     raw_changes = result.get("changes", {}).get("changes")
     if not isinstance(raw_changes, list) or not raw_changes:
         raise _fail("candidate_empty", "the result records no changed file")
-    changes = [FileChange(**c) for c in raw_changes]
+    try:
+        changes = [FileChange(**c) for c in raw_changes]
+    except TypeError:
+        raise _fail("candidate_malformed", "the result's changed-file records are malformed") from None
+    create_scope = (plan.get("workspace", {}).get("create") or {}).get("paths") or []
     paths = [c.path for c in changes]
     if len(set(paths)) != len(paths) or paths != sorted(paths):
         raise _fail("candidate_malformed", "the result's changed files are duplicated or out of order")
@@ -174,21 +179,36 @@ def load_candidate(run_dir: Path) -> Candidate:
     post_images: dict[str, bytes] = {}
     rendered: list[str] = []
     for change in changes:
-        if change.path not in editable:
-            raise _fail("candidate_out_of_scope", f"{change.path} is not an editable file of the plan")
-        if change.pre_sha256 != editable[change.path]["sha256"]:
-            raise _fail("baseline_mismatch", f"the recorded pre-image of {change.path} is not the planned baseline")
-        try:
-            pre = (run_dir / "baseline").joinpath(*change.path.split("/")).read_bytes()
-            post = post_root.joinpath(*change.path.split("/")).read_bytes()
-        except OSError:
-            raise _fail("candidate_missing", f"the run no longer holds both images of {change.path}") from None
-        if sha256_bytes(pre) != change.pre_sha256:
-            raise _fail("baseline_changed", f"the run's baseline copy of {change.path} changed")
+        if change.kind == "create":
+            # P1-DAILY-1 (AG-11): a new file inside the plan's create scope,
+            # absent from the baseline, with no pre-image.
+            if not v3 or not any(_under(change.path, e) for e in create_scope):
+                raise _fail("candidate_out_of_scope", f"{change.path} is not inside the plan's create scope")
+            if change.path in manifest or change.pre_sha256 is not None or change.pre_size != 0:
+                raise _fail("candidate_malformed", f"{change.path} is recorded as created but exists in the baseline")
+            try:
+                post = post_root.joinpath(*change.path.split("/")).read_bytes()
+            except OSError:
+                raise _fail("candidate_missing", f"the run no longer holds the created file {change.path}") from None
+            pre = b""
+        elif change.kind == "modify":
+            if change.path not in editable:
+                raise _fail("candidate_out_of_scope", f"{change.path} is not an editable file of the plan")
+            if change.pre_sha256 != editable[change.path]["sha256"]:
+                raise _fail("baseline_mismatch", f"the recorded pre-image of {change.path} is not the planned baseline")
+            try:
+                pre = (run_dir / "baseline").joinpath(*change.path.split("/")).read_bytes()
+                post = post_root.joinpath(*change.path.split("/")).read_bytes()
+            except OSError:
+                raise _fail("candidate_missing", f"the run no longer holds both images of {change.path}") from None
+            if sha256_bytes(pre) != change.pre_sha256:
+                raise _fail("baseline_changed", f"the run's baseline copy of {change.path} changed")
+        else:
+            raise _fail("candidate_malformed", f"{change.path} has an unknown change kind")
         if sha256_bytes(post) != change.post_sha256:
             raise _fail("candidate_changed", f"the candidate post-image of {change.path} no longer matches the result")
         try:
-            text, _, _ = file_diff(change.path, pre, post)
+            text, _, _ = file_diff(change.path, pre, post, kind=change.kind)
         except UnicodeDecodeError:
             raise _fail("candidate_malformed", f"{change.path} is not UTF-8") from None
         rendered.append(text)
@@ -198,9 +218,27 @@ def load_candidate(run_dir: Path) -> Candidate:
         raise _fail("diff_inconsistent", f"{rd.DIFF_FILE} is not the diff of the baseline and the candidate post-images")
 
     verifications = result.get("verifications") or []
-    if not verifications or not verifications[-1].get("passed"):
-        raise _fail("candidate_not_verified", "the result has no passing final verification")
-    final = verifications[-1]
+    if v3:
+        # The candidate names the verification that proved it (after a
+        # reviewer-driven correction fell back, it is not the last one).
+        label = (result.get("candidate") or {}).get("verified_by")
+        matching = [v for v in verifications if v.get("label") == label]
+        if len(matching) != 1 or not matching[0].get("passed"):
+            raise _fail("candidate_not_verified", "the result names no passing verification of its candidate")
+        final = matching[0]
+        recorded = (result.get("candidate") or {}).get("files") or {}
+        expected = {
+            ch.path: {"pre_sha256": ch.pre_sha256, "post_sha256": ch.post_sha256, **({"kind": ch.kind} if ch.kind != "modify" else {})}
+            for ch in changes
+        }
+        if recorded != expected:
+            raise _fail("candidate_malformed", "the result's candidate record does not match its changed files")
+        if final.get("candidate_post_sha256") != {p: v["post_sha256"] for p, v in sorted(expected.items())}:
+            raise _fail("candidate_not_verified", "the named verification did not verify exactly this candidate")
+    else:
+        if not verifications or not verifications[-1].get("passed"):
+            raise _fail("candidate_not_verified", "the result has no passing final verification")
+        final = verifications[-1]
     if v2 and final.get("candidate_consistent_after_verification") is not True:
         raise _fail("candidate_not_verified", "the final verification did not prove the candidate unchanged")
     try:
@@ -235,6 +273,10 @@ def load_candidate(run_dir: Path) -> Candidate:
     )
 
 
+def _under(rel: str, entry: str) -> bool:
+    return rel.startswith(entry) if entry.endswith("/") else rel == entry
+
+
 def candidate_subject(c: Candidate) -> dict:
     """What a review is bound to: the exact task, baseline, candidate, diff and
     verification evidence of one run."""
@@ -248,7 +290,10 @@ def candidate_subject(c: Candidate) -> dict:
         "baseline_head": c.plan["workspace"]["head"],
         "baseline_manifest_sha256": c.manifest_sha256,
         "candidate_source": c.source,
-        "candidate": {ch.path: {"pre_sha256": ch.pre_sha256, "post_sha256": ch.post_sha256} for ch in c.changes},
+        "candidate": {
+            ch.path: {"pre_sha256": ch.pre_sha256, "post_sha256": ch.post_sha256, **({"kind": ch.kind} if ch.kind != "modify" else {})}
+            for ch in c.changes
+        },
         "verification": {
             "label": c.verification["label"],
             "record_sha256": c.verification_record_sha256,
@@ -315,10 +360,60 @@ def collect_reviews(c: Candidate) -> tuple[list[dict], list[str]]:
     return reviews, notes
 
 
-def acceptance_subject(c: Candidate, reviews: list[dict]) -> dict:
+def collect_review_history(c: Candidate) -> list[dict]:
+    """The session's review cycles and the implementer's responses (P1-DAILY-1,
+    AG-13), each re-checked against the digest the result recorded.
+
+    Earlier cycles reviewed EARLIER candidates: they are history, shown to the
+    human, never a review of the candidate being decided. The final cycle's
+    entry carries only the implementer's response to the bound review, if it
+    answered without changing the candidate. Empty for results without cycles
+    (released P1 results, or a single review with no correction)."""
+    cycles = c.result.get("review_cycles") or []
+    responses = {r.get("after_review_cycle"): r for r in c.result.get("implementer_responses_to_review") or []}
+    if len(cycles) <= 1 and not responses:
+        return []
+    final_cycle = (c.result.get("candidate") or {}).get("review_cycle")
+    history: list[dict] = []
+    for cyc in cycles:
+        n = cyc.get("cycle")
+        entry: dict = {"cycle": n, "is_final": n == final_cycle, "status": (cyc.get("review") or {}).get("status"),
+                       "model": (cyc.get("review") or {}).get("model"), "body": None, "response_text": None}
+        rv = cyc.get("review") or {}
+        if not entry["is_final"] and rv.get("status") == "valid":
+            try:
+                data = (c.run_dir / rv["review_file"]).read_bytes()
+                entry["body"] = json.loads(data.decode("utf-8"))
+            except (OSError, ValueError, KeyError, UnicodeDecodeError):
+                raise _fail("review_evidence_missing", f"the review of cycle {n} is missing or unreadable") from None
+            if sha256_bytes(data) != rv.get("review_sha256"):
+                raise _fail("review_evidence_changed", f"the review of cycle {n} no longer matches the result")
+            entry["review_file"], entry["review_sha256"] = rv["review_file"], rv["review_sha256"]
+        resp = responses.get(n)
+        if resp is not None:
+            try:
+                data = (c.run_dir / resp["file"]).read_bytes()
+            except (OSError, KeyError):
+                raise _fail("review_evidence_missing", f"the implementer's response after cycle {n} is missing") from None
+            if sha256_bytes(data) != resp.get("sha256"):
+                raise _fail("review_evidence_changed", f"the implementer's response after cycle {n} no longer matches the result")
+            entry["response_text"] = data.decode("utf-8", errors="replace")
+            entry["response_file"], entry["response_sha256"] = resp["file"], resp["sha256"]
+        if entry["is_final"] and entry["response_text"] is None:
+            continue
+        history.append(entry)
+    return history
+
+
+def acceptance_subject(c: Candidate, reviews: list[dict], history: list[dict] | None = None) -> dict:
     """The exact subject of a human acceptance decision."""
     subject = candidate_subject(c)
     subject["reviews"] = [{k: r[k] for k in ("id", "kind", "model", "file", "sha256", "verdict")} for r in reviews]
+    if history:
+        subject["review_history"] = [
+            {k: h.get(k) for k in ("cycle", "is_final", "status", "model", "review_file", "review_sha256", "response_file", "response_sha256")}
+            for h in history
+        ]
     return subject
 
 

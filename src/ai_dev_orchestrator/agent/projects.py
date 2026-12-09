@@ -1,0 +1,305 @@
+"""Reusable agent projects (P1-DAILY-1).
+
+A *project* is an ordinary agent-session config file (schema v2) kept under a
+name in AIDO's project directory, so a daily task needs only the project name
+and the task text. ``agent-init`` writes one from a few explicit answers and
+validates it; ``agent-projects`` lists them; ``agent-check`` validates one
+against the repository, the harness and the environment without reading any
+credential value. Advanced users keep writing the YAML by hand and pass its
+path anywhere a project name is accepted.
+
+Nothing here contacts a model, writes the repository or reads a key: the key
+and the base URL stay environment-only (``AIDO_LITELLM_API_KEY`` /
+``AIDO_LITELLM_BASE_URL``), and the endpoint written here is the AUTHORITY the
+environment's URL must match, typed explicitly by the operator (never derived
+from the environment).
+
+The model presets mirror the accepted Pi entries of the P1 pilots: exact served
+model ids, context, output token value Pi requires, and the Pi compatibility
+(``thinking_format``, ``supports_reasoning_effort``). They introduce no token
+cap of their own and send no reasoning parameter the pilots did not.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import yaml
+
+from ai_dev_orchestrator.agent.config import SCHEMA_V2, AgentConfigError, AgentSessionConfig, load_agent_config
+
+
+def _default_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "AIDO" / "agent-projects"
+
+
+PROJECTS_ROOT: Path = _default_root()
+NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+MODEL_PRESETS: dict[str, dict] = {
+    # As the PO's working Pi entry: no reasoning parameter is sent.
+    "minimax-m3": {"model": "minimax-m3", "context_window": 1048576, "max_output_tokens": 65536, "reasoning": True,
+                   "thinking": "medium", "supports_reasoning_effort": False, "supports_store": False},
+    # As the PO's working Pi entry: chat_template_kwargs.enable_thinking (on/off).
+    "qwen3.8-27b": {"model": "qwen3.8-27b", "context_window": 1000000, "max_output_tokens": 65536, "reasoning": True,
+                    "thinking": "medium", "thinking_format": "qwen-chat-template", "supports_reasoning_effort": True,
+                    "supports_store": False},
+    # Optional; reviewer with tools: none (P1-AGENT-1 F-2), no reasoning_effort (AMAX 400).
+    "gpt-oss-20b": {"model": "gpt-oss-20b", "context_window": 131072, "max_output_tokens": 32768, "reasoning": True,
+                    "thinking": "medium", "supports_reasoning_effort": False, "supports_store": False},
+}
+REVIEWER_TOOLS = {"gpt-oss-20b": "none"}
+RECOMMENDED_PAIRING = ("minimax-m3", "qwen3.8-27b")
+IMPLEMENTER_BUDGETS = {"wall_clock_seconds": 3600, "idle_timeout_seconds": 600, "max_turns": 80,
+                       "max_tool_calls": 200, "max_command_runs": 20}
+REVIEWER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 20,
+                    "max_tool_calls": 40, "max_command_runs": 0}
+TEST_RUNNERS = ("unittest", "pytest")
+DEFAULT_PI_CLI = Path(os.environ.get("APPDATA") or "", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+DEFAULT_TOOLS_BIN = Path.home() / ".pi" / "agent" / "bin"
+
+
+class ProjectError(Exception):
+    def __init__(self, category: str, message: str) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+def project_path(name_or_path: str) -> Path:
+    """A project name (under :data:`PROJECTS_ROOT`) or a path to a config file."""
+    candidate = Path(name_or_path)
+    if candidate.suffix.lower() in (".yaml", ".yml") or candidate.is_file():
+        if not candidate.is_file():
+            raise ProjectError("project_missing", f"config file {name_or_path!r} does not exist")
+        return candidate
+    if not NAME.fullmatch(name_or_path):
+        raise ProjectError("project_name_invalid", f"project name {name_or_path!r} must match {NAME.pattern}")
+    path = PROJECTS_ROOT / f"{name_or_path}.yaml"
+    if not path.is_file():
+        raise ProjectError("project_missing", f"no project named {name_or_path!r} (see agent-projects; create one with agent-init)")
+    return path
+
+
+def list_projects() -> list[dict]:
+    rows = []
+    if not PROJECTS_ROOT.is_dir():
+        return rows
+    for path in sorted(PROJECTS_ROOT.glob("*.yaml")):
+        try:
+            config, _ = load_agent_config(path)
+            rows.append({"name": path.stem, "path": str(path), "workspace": config.workspace_path,
+                         "implementer": config.implementer.model, "reviewer": config.reviewer.model, "valid": True})
+        except AgentConfigError as exc:
+            rows.append({"name": path.stem, "path": str(path), "valid": False, "error": str(exc)[:200]})
+    return rows
+
+
+def parse_endpoint(text: str) -> dict:
+    """``scheme://host:port[/base]`` typed by the operator; the port is explicit."""
+    parts = urlsplit(text.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment or parts.username:
+        raise ProjectError("endpoint_invalid", "--endpoint must be scheme://host:port[/base_path] (http or https)")
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        raise ProjectError("endpoint_invalid", "--endpoint needs an explicit port (it is never inferred from the scheme)")
+    return {"scheme": parts.scheme, "host": parts.hostname, "port": port, "base_path": parts.path.rstrip("/")}
+
+
+def _commands(runner: str, python: str, tests_dir: str, timeout: int) -> tuple[dict, str]:
+    d = tests_dir.strip("/")
+    if runner == "unittest":
+        full = {"executable": python, "args": ["-B", "-E", "-s", "-m", "unittest", "discover", "-s", d, "-t", "."],
+                "timeout_seconds": timeout, "max_output_bytes": 262144,
+                "description": f"run the whole unittest suite under {d}/ (AIDO's verification)"}
+        one = {"executable": python, "args": ["-B", "-E", "-s", "-m", "unittest"],
+               "timeout_seconds": timeout, "max_output_bytes": 262144,
+               "description": "run selected unittest modules/classes/tests, e.g. " + d.replace("/", ".") + ".test_x.TestY",
+               "parameters": {"kind": "python_module", "prefixes": [d.replace("/", ".") + "."], "max_args": 5,
+                              "allowed_flags": ["-v", "-f"]}}
+    elif runner == "pytest":
+        base = ["-B", "-E", "-s", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+        full = {"executable": python, "args": [*base, d], "timeout_seconds": timeout, "max_output_bytes": 262144,
+                "description": f"run the whole pytest suite under {d}/ (AIDO's verification)"}
+        one = {"executable": python, "args": base, "timeout_seconds": timeout, "max_output_bytes": 262144,
+               "description": f"run selected pytest files or tests, e.g. {d}/test_x.py::test_y",
+               "parameters": {"kind": "pytest_node", "prefixes": [d + "/"], "max_args": 5,
+                              "allowed_flags": ["-x", "-v", "--tb=short"]}}
+    else:
+        raise ProjectError("test_runner_invalid", f"--test-runner must be one of {', '.join(TEST_RUNNERS)}")
+    return {"tests": full, "test_one": one}, "tests"
+
+
+def build_project_config(
+    *,
+    workspace: str,
+    python: str,
+    test_runner: str,
+    tests_dir: str,
+    editable: list[str],
+    create: list[str],
+    implementer: str,
+    reviewer: str,
+    endpoint: str,
+    allow_insecure_http: bool,
+    node: str,
+    pi_cli_js: str,
+    tools_bin_dir: str | None,
+    runs_root: str,
+    max_rounds: int,
+    on_review: str,
+    test_timeout_seconds: int = 600,
+) -> dict:
+    for label, model in (("implementer", implementer), ("reviewer", reviewer)):
+        if model not in MODEL_PRESETS:
+            raise ProjectError("model_unknown", f"--{label} must be one of {', '.join(MODEL_PRESETS)} (edit the YAML for others)")
+    commands, verification = _commands(test_runner, python, tests_dir, test_timeout_seconds)
+    reviewer_role = {**MODEL_PRESETS[reviewer], "tools": REVIEWER_TOOLS.get(reviewer, "read_only"), "budgets": dict(REVIEWER_BUDGETS)}
+    cfg = {
+        "schema": SCHEMA_V2,
+        "workspace_path": workspace,
+        "runs_root": runs_root,
+        "editable_paths": editable,
+        "commands": commands,
+        "verification": {"command": verification},
+        "harness": {"kind": "pi", "node_executable": node, "pi_cli_js": pi_cli_js},
+        "provider": {"kind": "litellm", "endpoint": parse_endpoint(endpoint)},
+        "implementer": {**MODEL_PRESETS[implementer], "budgets": dict(IMPLEMENTER_BUDGETS)},
+        "reviewer": reviewer_role,
+        "correction": {"max_rounds": max_rounds, "on_review": on_review},
+    }
+    if create:
+        cfg["create"] = {"paths": create}
+    if tools_bin_dir:
+        cfg["harness"]["tools_bin_dir"] = tools_bin_dir
+    if allow_insecure_http:
+        cfg["provider"]["allow_insecure_http"] = True
+    return cfg
+
+
+HEADER = """\
+# AIDO agent project '{name}' (written by agent-init; edit freely, it is validated on every use).
+# No credential and no base URL here: AIDO_LITELLM_BASE_URL / AIDO_LITELLM_API_KEY come from the
+# environment, and the base URL must match provider.endpoint exactly.
+# editable_paths: 'dir/' = every tracked file under it; create.paths: where NEW files may be added.
+# commands.test_one: the agent may append the listed kind of arguments; AIDO's verification is 'tests'.
+# correction: one total budget; on_review: auto = a valid changes_requested review may trigger a round.
+"""
+
+
+def write_project(name: str, cfg: dict, *, force: bool = False) -> Path:
+    if not NAME.fullmatch(name):
+        raise ProjectError("project_name_invalid", f"project name {name!r} must match {NAME.pattern}")
+    body = (HEADER.format(name=name) + yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)).encode("utf-8")
+    PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
+    path = PROJECTS_ROOT / f"{name}.yaml"
+    tmp = PROJECTS_ROOT / f".{name}.yaml.new"
+    tmp.write_bytes(body)
+    try:
+        try:
+            AgentSessionConfig.model_validate(yaml.safe_load(body.decode("utf-8")))
+        except Exception as exc:  # noqa: BLE001 - report the validation error, write nothing
+            raise ProjectError("config_invalid", f"the generated config is not valid: {exc}") from None
+        if path.exists() and not force:
+            raise ProjectError("project_exists", f"project {name!r} already exists at {path} (use --force to replace it)")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return path
+
+
+def default_node() -> str | None:
+    found = shutil.which("node")
+    return os.path.realpath(found) if found else None
+
+
+def default_pi_cli() -> str | None:
+    return str(DEFAULT_PI_CLI) if DEFAULT_PI_CLI.is_file() else None
+
+
+def default_tools_bin() -> str | None:
+    return str(DEFAULT_TOOLS_BIN) if all((DEFAULT_TOOLS_BIN / n).is_file() for n in ("rg.exe", "fd.exe")) else None
+
+
+def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
+    """Read-only readiness check. Never reads a credential VALUE (presence only)."""
+    from ai_dev_orchestrator.agent import pi_harness as ph
+    from ai_dev_orchestrator.agent.session import (
+        BASE_URL_ENV,
+        KEY_ENV,
+        AgentSessionRefused,
+        _validate_commands,
+        check_base_url,
+        command_parameters_text,
+    )
+    from ai_dev_orchestrator.agent.workspace import (
+        AgentWorkspaceRefused,
+        observe_workspace,
+        resolve_editable,
+        tracked_in_create_scope,
+    )
+
+    lines: list[str] = []
+    ok = True
+
+    def bad(msg: str) -> None:
+        nonlocal ok
+        ok = False
+        lines.append("[FAIL] " + msg)
+
+    try:
+        config, _raw = load_agent_config(path)
+    except AgentConfigError as exc:
+        return False, [f"[FAIL] {exc}"]
+    lines.append(f"[OK]   config {path} ({config.schema_})")
+    lines.append(f"       implementer {config.implementer.model} -> reviewer {config.reviewer.model}"
+                 + ("  (recommended pairing)" if (config.implementer.model, config.reviewer.model) == RECOMMENDED_PAIRING else ""))
+    try:
+        obs = observe_workspace(config)
+        scope = resolve_editable(obs, list(config.editable_paths))
+        lines.append(f"[OK]   repository {obs.root} clean at {obs.head[:12]}, {len(obs.tracked)} tracked files")
+        lines.append(f"[OK]   editable: {len(scope.paths)} file(s) from {', '.join(config.editable_paths)}"
+                     + (f"; {len(scope.excluded_not_utf8)} non-UTF-8 excluded" if scope.excluded_not_utf8 else ""))
+        if config.create is not None:
+            lines.append(f"[OK]   create scope: {', '.join(config.create.paths)} "
+                         f"({len(tracked_in_create_scope(obs.tracked, config.create_paths))} tracked file(s) there are protected)")
+    except AgentWorkspaceRefused as exc:
+        bad(f"repository: {exc} [{exc.category}]")
+    try:
+        _validate_commands(config)
+        for cid, p in config.commands.items():
+            extra = command_parameters_text(p)
+            lines.append(f"[OK]   command {cid}: {p.executable}" + (f"  (agent may append {extra})" if extra else ""))
+    except AgentSessionRefused as exc:
+        bad(f"commands: {exc}")
+    try:
+        identity = ph.harness_identity(config)
+        lines.append(f"[OK]   harness: Pi {identity.pi_version} via {identity.node_executable}"
+                     + ("" if identity.search_tools else " (no rg/fd: the agent has no grep/find tools)"))
+    except ph.HarnessSetupError as exc:
+        bad(f"harness: {exc}")
+    ep = config.provider.endpoint
+    lines.append(f"       endpoint authority {ep.scheme}://{ep.host}:{ep.port}{ep.base_path}"
+                 + ("" if ep.scheme == "https" else "  NOT TLS-ENCRYPTED"))
+    base = environ.get(BASE_URL_ENV)
+    if not base:
+        bad(f"{BASE_URL_ENV} is not set in this environment")
+    else:
+        try:
+            check_base_url(config, base)
+            lines.append(f"[OK]   {BASE_URL_ENV} matches the endpoint authority")
+        except AgentSessionRefused as exc:
+            bad(str(exc))
+    if KEY_ENV in environ:
+        lines.append(f"[OK]   {KEY_ENV} is set (value not read)")
+    else:
+        bad(f"{KEY_ENV} is not set in this environment")
+    return ok, lines
