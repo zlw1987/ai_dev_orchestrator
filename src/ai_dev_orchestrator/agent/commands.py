@@ -279,7 +279,7 @@ def register_agent_commands(app: typer.Typer) -> None:
         workspace: Path = typer.Option(..., "--workspace", exists=True, file_okay=False, help="The repository (canonical absolute path)."),
         python: Path = typer.Option(..., "--python", exists=True, dir_okay=False, help="Absolute python.exe that runs the project's tests."),
         test_runner: str = typer.Option(..., "--test-runner", help="unittest or pytest."),
-        endpoint: str = typer.Option(..., "--endpoint", help="Endpoint AUTHORITY scheme://host:port[/base] (must equal AIDO_LITELLM_BASE_URL)."),
+        endpoint: str = typer.Option(..., "--endpoint", help=r"Endpoint AUTHORITY scheme://host:port\[/base] (must equal AIDO_LITELLM_BASE_URL)."),
         editable: list[str] = typer.Option(..., "--editable", help="Editable scope: an exact tracked file, or dir/ for every tracked file under it. Repeatable."),
         create: list[str] = typer.Option([], "--create", help="Where NEW files may be created: dir/ or an exact new path. Repeatable."),
         tests_dir: str = typer.Option("tests", "--tests-dir", help="The tests directory (repo-relative)."),

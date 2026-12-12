@@ -33,12 +33,31 @@ import yaml
 from ai_dev_orchestrator.agent.config import SCHEMA_V2, AgentConfigError, AgentSessionConfig, load_agent_config
 
 
-def _default_root() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+def _safe_home() -> Path | None:
+    """Return the user's home directory, or ``None`` if it cannot be determined.
+
+    ``Path.home()`` raises ``RuntimeError`` when none of the platform's usual
+    names (``USERPROFILE`` / ``HOMEDRIVE`` + ``HOMEPATH`` on Windows, ``HOME``
+    elsewhere) is set. That is exactly the situation AIDO's verification
+    environment has, so importing this module must not depend on it.
+    """
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
+def _default_root() -> Path | None:
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        home = _safe_home()
+        if home is None:
+            return None
+        base = str(home)
     return Path(base) / "AIDO" / "agent-projects"
 
 
-PROJECTS_ROOT: Path = _default_root()
+PROJECTS_ROOT: Path | None = _default_root()
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
 MODEL_PRESETS: dict[str, dict] = {
@@ -61,7 +80,14 @@ REVIEWER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "ma
                     "max_tool_calls": 40, "max_command_runs": 0}
 TEST_RUNNERS = ("unittest", "pytest")
 DEFAULT_PI_CLI = Path(os.environ.get("APPDATA") or "", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
-DEFAULT_TOOLS_BIN = Path.home() / ".pi" / "agent" / "bin"
+
+
+def _default_tools_bin() -> Path | None:
+    home = _safe_home()
+    return None if home is None else home / ".pi" / "agent" / "bin"
+
+
+DEFAULT_TOOLS_BIN: Path | None = _default_tools_bin()
 
 
 class ProjectError(Exception):
@@ -79,6 +105,8 @@ def project_path(name_or_path: str) -> Path:
         return candidate
     if not NAME.fullmatch(name_or_path):
         raise ProjectError("project_name_invalid", f"project name {name_or_path!r} must match {NAME.pattern}")
+    if PROJECTS_ROOT is None:
+        raise ProjectError("projects_root_unknown", f"project root is unknown in this environment; pass a config path instead of project name {name_or_path!r}")
     path = PROJECTS_ROOT / f"{name_or_path}.yaml"
     if not path.is_file():
         raise ProjectError("project_missing", f"no project named {name_or_path!r} (see agent-projects; create one with agent-init)")
@@ -87,7 +115,7 @@ def project_path(name_or_path: str) -> Path:
 
 def list_projects() -> list[dict]:
     rows = []
-    if not PROJECTS_ROOT.is_dir():
+    if PROJECTS_ROOT is None or not PROJECTS_ROOT.is_dir():
         return rows
     for path in sorted(PROJECTS_ROOT.glob("*.yaml")):
         try:
@@ -197,6 +225,8 @@ HEADER = """\
 def write_project(name: str, cfg: dict, *, force: bool = False) -> Path:
     if not NAME.fullmatch(name):
         raise ProjectError("project_name_invalid", f"project name {name!r} must match {NAME.pattern}")
+    if PROJECTS_ROOT is None:
+        raise ProjectError("projects_root_unknown", f"project root is unknown in this environment; cannot write project {name!r}")
     body = (HEADER.format(name=name) + yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)).encode("utf-8")
     PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
     path = PROJECTS_ROOT / f"{name}.yaml"
@@ -226,6 +256,8 @@ def default_pi_cli() -> str | None:
 
 
 def default_tools_bin() -> str | None:
+    if DEFAULT_TOOLS_BIN is None:
+        return None
     return str(DEFAULT_TOOLS_BIN) if all((DEFAULT_TOOLS_BIN / n).is_file() for n in ("rg.exe", "fd.exe")) else None
 
 
