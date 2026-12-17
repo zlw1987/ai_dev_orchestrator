@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ai_dev_orchestrator.agent import run_dir as rd
-from ai_dev_orchestrator.agent.workspace import FileChange, file_diff, sha256_bytes
+from ai_dev_orchestrator.agent.workspace import FileChange, file_diff, is_protected, sha256_bytes
 
 RESULT_SCHEMAS = ("aido-agent-session-result.v1", "aido-agent-session-result.v2", "aido-agent-session-result.v3")
 
@@ -162,6 +162,9 @@ def load_candidate(run_dir: Path) -> Candidate:
     if v2 and result.get("baseline_manifest_sha256") != sha256_bytes(manifest_bytes):
         raise _fail("baseline_mismatch", "the baseline manifest does not match the result")
 
+    editable = dict(editable)
+    create_scope_extra = _granted_scope(run_dir, plan, inputs, result, manifest, editable)
+
     raw_changes = result.get("changes", {}).get("changes")
     if not isinstance(raw_changes, list) or not raw_changes:
         raise _fail("candidate_empty", "the result records no changed file")
@@ -169,7 +172,7 @@ def load_candidate(run_dir: Path) -> Candidate:
         changes = [FileChange(**c) for c in raw_changes]
     except TypeError:
         raise _fail("candidate_malformed", "the result's changed-file records are malformed") from None
-    create_scope = (plan.get("workspace", {}).get("create") or {}).get("paths") or []
+    create_scope = list((plan.get("workspace", {}).get("create") or {}).get("paths") or []) + create_scope_extra
     paths = [c.path for c in changes]
     if len(set(paths)) != len(paths) or paths != sorted(paths):
         raise _fail("candidate_malformed", "the result's changed files are duplicated or out of order")
@@ -178,7 +181,10 @@ def load_candidate(run_dir: Path) -> Candidate:
     pre_images: dict[str, bytes] = {}
     post_images: dict[str, bytes] = {}
     rendered: list[str] = []
+    protected = plan.get("authority", {}).get("protected_paths") or []
     for change in changes:
+        if is_protected(change.path, protected):
+            raise _fail("candidate_out_of_scope", f"{change.path} is protected by the project profile")
         if change.kind == "create":
             # P1-DAILY-1 (AG-11): a new file inside the plan's create scope,
             # absent from the baseline, with no pre-image.
@@ -271,6 +277,40 @@ def load_candidate(run_dir: Path) -> Candidate:
         verification_record_sha256=sha256_bytes(record_bytes),
         warnings=warnings,
     )
+
+
+def _granted_scope(run_dir: Path, plan: dict, inputs: FrozenInputs, result: dict, manifest: dict, editable: dict) -> list[str]:
+    """P1-AUTOPLAN-1: files a human allowed during the run.
+
+    Each scope decision the result lists must still hash to what the result
+    recorded and bind this run and plan; a granted modification adds exactly
+    that tracked file (with its baseline digest from the manifest) to
+    ``editable`` in place, and a granted creation returns that exact path as
+    additional create scope. A record not listed by the result grants nothing."""
+    extra: list[str] = []
+    for ref in result.get("scope_expansions") or []:
+        try:
+            data = run_dir.joinpath(*str(ref["file"]).split("/")).read_bytes()
+            record = json.loads(data.decode("utf-8"))
+        except (OSError, ValueError, KeyError, UnicodeDecodeError):
+            raise _fail("scope_decision_missing", "a scope decision the result lists is missing or unreadable") from None
+        if sha256_bytes(data) != ref.get("sha256"):
+            raise _fail("scope_decision_changed", f"{ref['file']} no longer matches the digest the result recorded")
+        if record.get("run_id") != plan.get("run_id") or record.get("plan_sha256") != inputs.plan_sha256:
+            raise _fail("scope_decision_mismatch", f"{ref['file']} does not bind this run and plan")
+        if record.get("decision") != "allow":
+            continue
+        for g in record.get("granted") or []:
+            path = g.get("path")
+            if g.get("kind") == "modify":
+                if path not in manifest or manifest[path]["sha256"] != g.get("baseline_sha256"):
+                    raise _fail("scope_decision_mismatch", f"{ref['file']}: {path} is not that baseline file")
+                editable[path] = {"sha256": manifest[path]["sha256"], "size": manifest[path]["size"]}
+            elif g.get("kind") == "create" and isinstance(path, str) and path not in manifest:
+                extra.append(path)
+            else:
+                raise _fail("scope_decision_mismatch", f"{ref['file']} grants a malformed entry")
+    return extra
 
 
 def _under(rel: str, entry: str) -> bool:

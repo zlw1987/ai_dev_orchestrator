@@ -29,6 +29,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
 from ai_dev_orchestrator.agent.config import AgentSessionConfig
 
@@ -143,6 +144,34 @@ def under(rel: str, entry: str) -> bool:
     return rel.startswith(entry) if entry.endswith("/") else rel == entry
 
 
+def _name_key(rel: str) -> str:
+    """``rel`` as Windows names it: case-insensitive, and the trailing dots and
+    spaces of a component do not count. Unchanged on other systems."""
+    if os.name != "nt":
+        return rel.rstrip("/")
+    return "/".join(part.rstrip(" .") for part in rel.rstrip("/").split("/")).lower()
+
+
+def is_protected(rel: str, protected: Iterable[str]) -> bool:
+    """Whether ``rel`` (a file or a ``dir/`` entry) is, or is under, a protected
+    entry (schema v3 ``planning.protected_paths``), however it is spelled."""
+    key = _name_key(rel)
+    return any(key == e or key.startswith(e + "/") for e in map(_name_key, protected))
+
+
+def contains_protected(rel_dir: str, protected: Iterable[str]) -> bool:
+    """Whether a ``dir/`` entry has a protected entry somewhere under it."""
+    key = _name_key(rel_dir) + "/"
+    return rel_dir.endswith("/") and any(_name_key(e).startswith(key) for e in protected)
+
+
+def unprotected_create_paths(config: AgentSessionConfig) -> list[str]:
+    """The create scope without entries that are themselves protected. A
+    directory that merely contains a protected path stays; creations in the
+    protected part are refused by :func:`detect_changes`."""
+    return [p for p in config.create_paths if not is_protected(p, config.protected_paths)]
+
+
 @dataclass(frozen=True)
 class EditableScope:
     """The exact editable files a configured scope names at one HEAD."""
@@ -150,33 +179,42 @@ class EditableScope:
     paths: tuple[str, ...]
     baseline: dict
     excluded_not_utf8: tuple[str, ...] = ()
+    excluded_protected: tuple[str, ...] = ()
 
 
-def resolve_editable(obs: WorkspaceObservation, scope: list[str]) -> EditableScope:
+def resolve_editable(obs: WorkspaceObservation, scope: list[str], protected: Iterable[str] = ()) -> EditableScope:
     """Expand the configured editable scope into exact tracked files.
 
     An exact entry must be a tracked UTF-8 file (else refused, as before). A
     ``dir/`` entry (config v2) names every tracked file under it at this HEAD;
     non-UTF-8 files under it are excluded and listed, never silently editable.
+    A ``protected`` file (config v3) is excluded and listed whichever entry names it.
     The plan records the exact result, so the human approves exact files."""
     tracked = set(obs.tracked)
     chosen: list[str] = []
     excluded: list[str] = []
+    locked: list[str] = []
     for entry in scope:
         if entry.endswith("/"):
             matches = [p for p in obs.tracked if p.startswith(entry)]
             if not matches:
                 raise AgentWorkspaceRefused("editable_dir_empty", f"editable directory {entry!r} has no tracked file")
             for rel in matches:
-                if rel in chosen or rel in excluded:
+                if rel in chosen or rel in excluded or rel in locked:
                     continue
-                if _is_utf8(Path(obs.root, rel).read_bytes()):
+                if is_protected(rel, protected):
+                    locked.append(rel)
+                elif _is_utf8(Path(obs.root, rel).read_bytes()):
                     chosen.append(rel)
                 else:
                     excluded.append(rel)
         else:
             if entry not in tracked:
                 raise AgentWorkspaceRefused("editable_not_tracked", f"editable path {entry!r} is not an exact tracked file")
+            if is_protected(entry, protected):
+                if entry not in locked:
+                    locked.append(entry)
+                continue
             if not _is_utf8(Path(obs.root, entry).read_bytes()):
                 raise AgentWorkspaceRefused("editable_not_utf8", f"editable file {entry!r} is not UTF-8 text")
             if entry not in chosen:
@@ -185,7 +223,7 @@ def resolve_editable(obs: WorkspaceObservation, scope: list[str]) -> EditableSco
     for rel in chosen:
         data = Path(obs.root, rel).read_bytes()
         baseline[rel] = {"sha256": sha256_bytes(data), "size": len(data)}
-    return EditableScope(tuple(chosen), baseline, tuple(sorted(excluded)))
+    return EditableScope(tuple(chosen), baseline, tuple(sorted(excluded)), tuple(sorted(locked)))
 
 
 def _is_utf8(data: bytes) -> bool:
@@ -294,6 +332,7 @@ def detect_changes(
     agent_written: dict[str, str] | None = None,
     max_created_files: int = 0,
     max_created_file_bytes: int = 0,
+    protected: Iterable[str] = (),
 ) -> ChangeSet:
     """Compare the session copy with the baseline manifest.
 
@@ -304,7 +343,8 @@ def detect_changes(
     never widen the configured scope). An allowed but failed write, or a
     command that generated or later changed the file, does not qualify
     (R-DAILY-1). Other new files stay reported and are never applied. Too many or too large created files, or a created
-    file that is not UTF-8, are scope violations."""
+    file that is not UTF-8, are scope violations. So is a file the implementer
+    created at a ``protected`` path (config v3), even inside ``create_paths``."""
     result = ChangeSet()
     editable_set = set(editable)
     create_paths = create_paths or []
@@ -350,6 +390,9 @@ def detect_changes(
             if create_paths and any(under(rel, e) for e in create_paths) and _creatable_name(rel):
                 data = Path(dirpath, name).read_bytes()
                 agent_digest = written.get(_fold(rel))
+                if agent_digest is not None and is_protected(rel, protected):
+                    result.scope_violations.append({"path": rel, "kind": "created_in_protected_path"})
+                    continue
                 if agent_digest != sha256_bytes(data):
                     result.generated_in_create_scope.append(rel)
                     result.untracked_new_files.append(rel)

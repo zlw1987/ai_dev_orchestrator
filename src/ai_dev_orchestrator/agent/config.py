@@ -98,6 +98,12 @@ class CommandParameters(_Strict):
     kind: Literal["pytest_node", "python_module"]
     prefixes: list[str] = Field(min_length=1, max_length=20)
     max_args: int = Field(default=5, ge=1, le=20)
+    # P1-AUTOPLAN-1: the smallest number of TARGET (non-flag) arguments the
+    # agent must pass. 0 (the default, as released) lets the agent run the
+    # profile with no argument at all -- for a test profile, the whole suite;
+    # 1 or more makes the guard (v4) refuse an argument-less or flags-only run
+    # (the Task-01b 600 s full-suite run). AIDO-derived task configs use 1.
+    min_args: int = Field(default=0, ge=0, le=20)
     allowed_flags: list[str] = Field(default_factory=list, max_length=20)
 
     @field_validator("allowed_flags")
@@ -110,6 +116,8 @@ class CommandParameters(_Strict):
 
     @model_validator(mode="after")
     def _prefixes(self) -> "CommandParameters":
+        if self.min_args > self.max_args:
+            raise ValueError("parameters.min_args may not exceed parameters.max_args")
         for prefix in self.prefixes:
             if self.kind == "pytest_node":
                 _repo_relative(prefix, "parameters.prefixes", allow_dir=True)
@@ -271,6 +279,68 @@ class CreateConfig(_Strict):
 
 SCHEMA_V1 = "aido-agent-session-config.v1"
 SCHEMA_V2 = "aido-agent-session-config.v2"
+SCHEMA_V3 = "aido-agent-session-config.v3"
+
+
+class PlannerRole(ModelRole):
+    """P1-AUTOPLAN-1: the read-only repository-aware planner.
+
+    Same model metadata as any role. Its tools are fixed by AIDO (read, ls and,
+    when available, grep/find); it never receives an edit/write tool or the
+    command tool, and its output is inert text that AIDO validates against the
+    project profile before a human sees it. It may be the same served model as
+    the implementer: ROLE and MODEL stay distinct."""
+
+
+class PlanningConfig(_Strict):
+    """P1-AUTOPLAN-1: the project's planning bounds (config schema v3).
+
+    The profile's ``editable_paths``, ``create`` and ``commands`` are the
+    AUTHORITY CEILING; a task's scope is derived from a validated plan and is
+    never wider without an explicit, recorded human decision. Here:
+
+    - ``verify_with``: a command profile WITH ``parameters``; AIDO's task
+      verification is that profile's fixed argv plus the validated targets
+      (mandatory first). Without it, AIDO verifies every task with the
+      profile's own ``verification.command`` (and planner targets are advice);
+    - ``mandatory_targets``: always verified; a plan or a human edit can never
+      drop them;
+    - ``protected_paths``: never editable or creatable by any task, not even by
+      a human scope expansion (``dir/`` or exact);
+    - bounds on plan size and on scope expansions during a run."""
+
+    verify_with: str | None = None
+    mandatory_targets: list[str] = Field(default_factory=list, max_length=20)
+    protected_paths: list[str] = Field(default_factory=list, max_length=50)
+    max_modify_files: int = Field(default=25, ge=1, le=200)
+    max_create_entries: int = Field(default=10, ge=0, le=50)
+    max_verification_targets: int = Field(default=10, ge=1, le=50)
+    allow_scope_expansion: bool = True
+    max_run_scope_expansions: int = Field(default=3, ge=0, le=10)
+
+    @field_validator("protected_paths")
+    @classmethod
+    def _protected(cls, value: list[str]) -> list[str]:
+        for item in value:
+            _repo_relative(item, "planning.protected_paths", allow_dir=True)
+        return value
+
+
+class TaskScopeBinding(_Strict):
+    """Present ONLY in an AIDO-derived task config (never typed by a human):
+    which planning record and approved scope this config was derived from, and
+    the profile ceiling a scope-expansion decision during the run is judged
+    against. The run's config digest binds it."""
+
+    planning_id: str = Field(min_length=1, max_length=80)
+    profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scope_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    planned_head: str = Field(min_length=40, max_length=64)
+    pairing: Literal["primary", "reverse"] = "primary"
+    ceiling_editable_paths: list[str] = Field(min_length=1, max_length=50)
+    ceiling_create_paths: list[str] = Field(default_factory=list, max_length=20)
+    protected_paths: list[str] = Field(default_factory=list, max_length=50)
 
 
 class AgentSessionConfig(_Strict):
@@ -279,10 +349,14 @@ class AgentSessionConfig(_Strict):
     command ``parameters`` and ``correction.on_review``; a v1 file using any of
     them is refused, so a v1 config always means the released behaviour."""
 
-    schema_: Literal["aido-agent-session-config.v1", "aido-agent-session-config.v2"] = Field(alias="schema")
+    schema_: Literal[
+        "aido-agent-session-config.v1", "aido-agent-session-config.v2", "aido-agent-session-config.v3"
+    ] = Field(alias="schema")
     workspace_path: str
     runs_root: str
-    editable_paths: list[str] = Field(min_length=1, max_length=50)
+    # At least one entry, except in an AIDO-derived v3 task config whose task
+    # only creates files (checked in _cross).
+    editable_paths: list[str] = Field(max_length=200)
     create: CreateConfig | None = None
     commands: dict[str, CommandProfile]
     verification: VerificationConfig
@@ -291,6 +365,10 @@ class AgentSessionConfig(_Strict):
     implementer: ModelRole
     reviewer: ReviewerRole
     correction: CorrectionConfig
+    # Schema v3 only (P1-AUTOPLAN-1).
+    planner: PlannerRole | None = None
+    planning: PlanningConfig | None = None
+    task_scope: TaskScopeBinding | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
@@ -312,11 +390,25 @@ class AgentSessionConfig(_Strict):
 
     @property
     def is_v2(self) -> bool:
-        return self.schema_ == SCHEMA_V2
+        """Schema v2 features are available (v2, and v3 which extends it)."""
+        return self.schema_ in (SCHEMA_V2, SCHEMA_V3)
+
+    @property
+    def is_v3(self) -> bool:
+        return self.schema_ == SCHEMA_V3
 
     @property
     def create_paths(self) -> list[str]:
         return list(self.create.paths) if self.create is not None else []
+
+    @property
+    def protected_paths(self) -> list[str]:
+        """Schema v3 only: paths no session of this project may change or
+        create, whether planned, ``--no-plan`` or started directly."""
+        out = list(self.planning.protected_paths) if self.planning is not None else []
+        if self.task_scope is not None:
+            out += [p for p in self.task_scope.protected_paths if p not in out]
+        return out
 
     @field_validator("commands")
     @classmethod
@@ -330,6 +422,11 @@ class AgentSessionConfig(_Strict):
 
     @model_validator(mode="after")
     def _cross(self) -> "AgentSessionConfig":
+        if not self.editable_paths and (self.task_scope is None or self.create is None):
+            raise ValueError("editable_paths needs at least one entry")
+        if len(self.editable_paths) > 50 and self.task_scope is None:
+            # As released; only an AIDO-derived task config lists more exact files.
+            raise ValueError("editable_paths may list at most 50 entries")
         if self.verification.command not in self.commands:
             raise ValueError("verification.command must name one of commands")
         if self.implementer.model == self.reviewer.model:
@@ -352,11 +449,65 @@ class AgentSessionConfig(_Strict):
                 v2_only.append("commands.*.parameters")
             if self.correction.on_review != "off":
                 v2_only.append("correction.on_review")
+            if any(c.parameters is not None and c.parameters.min_args for c in self.commands.values()):
+                v2_only.append("commands.*.parameters.min_args")
             if v2_only:
                 raise ValueError(
                     f"{', '.join(v2_only)} need schema {SCHEMA_V2!r}; {SCHEMA_V1!r} is exactly the released contract"
                 )
+        if not self.is_v3:
+            if self.planner is not None or self.planning is not None or self.task_scope is not None:
+                raise ValueError(f"planner, planning and task_scope need schema {SCHEMA_V3!r}")
+            return self
+        if self.planner is None or self.planning is None:
+            raise ValueError(f"schema {SCHEMA_V3!r} (a planning project profile) needs both planner and planning")
+        vw = self.planning.verify_with
+        if vw is not None:
+            if vw not in self.commands or self.commands[vw].parameters is None:
+                raise ValueError("planning.verify_with must name a command profile that has parameters")
+            check_target_syntax_all(self.commands[vw].parameters, self.planning.mandatory_targets, "planning.mandatory_targets")
+        elif self.planning.mandatory_targets:
+            raise ValueError("planning.mandatory_targets needs planning.verify_with")
         return self
+
+
+_NODE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[[A-Za-z0-9_.\-]+\])?$")
+_NODE_PATH = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
+def target_syntax_error(spec: CommandParameters, target: str) -> str | None:
+    """Static check of one verification target against a parameter spec, as
+    the guard checks an agent argument (existence is checked separately,
+    against the repository). Flags are never targets."""
+    if not isinstance(target, str) or not target or len(target) > 300 or any(ord(c) < 32 for c in target):
+        return "must be a non-empty single-line string"
+    if target.startswith("-"):
+        return "a flag is not a verification target"
+    if spec.kind == "pytest_node":
+        parts = target.split("::")
+        p, names = parts[0], parts[1:]
+        if len(names) > 3 or any(not _NODE_NAME.fullmatch(n) for n in names):
+            return "test names must be plain identifiers"
+        p = p[:-1] if p.endswith("/") else p
+        if not _NODE_PATH.fullmatch(p) or p.startswith("/") or any(s in ("", ".", "..") for s in p.split("/")):
+            return "must be a plain repo-relative path"
+        if names and not p.endswith(".py"):
+            return "a test name needs a .py file"
+        if not any((p + "/").startswith(e) if e.endswith("/") else p == e for e in spec.prefixes):
+            return "is outside the authorized test paths " + ", ".join(spec.prefixes)
+        return None
+    if not _DOTTED.fullmatch(target) or target.endswith("."):
+        return "must be a dotted module/test id"
+    if not any(target.startswith(e) if e.endswith(".") else (target == e or target.startswith(e + ".")) for e in spec.prefixes):
+        return "is outside the authorized module prefixes " + ", ".join(spec.prefixes)
+    return None
+
+
+def check_target_syntax_all(spec: CommandParameters, targets: list[str], what: str) -> None:
+    for t in targets:
+        err = target_syntax_error(spec, t)
+        if err is not None:
+            raise ValueError(f"{what} entry {t!r} {err}")
 
 
 def load_agent_config(path: str | Path) -> tuple[AgentSessionConfig, bytes]:

@@ -151,7 +151,7 @@ def main() -> int:
     text = "\n".join(transcript)
     status_lines = sorted(base.git(repo, "status", "--porcelain", "-uall").splitlines())
     checks = {
-        "guard_v3_loaded": any(r.get("event") == "guard_loaded" and r.get("guard_version") == "aido-pi-guard.v3" for r in audit),
+        "guard_v3_loaded": any(r.get("event") == "guard_loaded" and r.get("guard_version") in ("aido-pi-guard.v3", "aido-pi-guard.v4") for r in audit),
         "failed_edit_was_allowed": any(r.get("tool") == "edit" and r.get("path") == "tests/generated.py" and r.get("decision") == "allowed" for r in audit),
         "failed_edit_recorded_as_error": results.get("tests/generated.py", {}).get("is_error") is True
         and results["tests/generated.py"].get("sha256") is None,

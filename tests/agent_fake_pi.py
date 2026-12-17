@@ -18,6 +18,9 @@ Each invocation consumes the next step for its role (counted in
                  "write_result" with the SHA-256 of the bytes written
     failed_writes: [relative path, ...]      an ALLOWED write whose tool then
                  failed: "allowed" + "write_result" is_error true, no file
+    blocked_writes: [relative path, ...]     a write the guard BLOCKED (outside
+                 the scope): a "blocked" tool_call audit record with the path,
+                 nothing written (P1-AUTOPLAN-1 scope requests)
     generate:    {relative path: text}       written WITHOUT an audit record
                  (a file a command generated, or changed after a write;
                  applied after ``writes`` and ``failed_writes``)
@@ -28,6 +31,9 @@ Each invocation consumes the next step for its role (counted in
     exit_code:   process exit code (default 0)
     echo_key:    true -> print the API key to stderr and into an event
     terminate:   true -> record a guard "terminate" block in the audit log
+    leak:        true -> write the key and base URL into a Pi session file and
+                 stderr, before any ``sleep``; "truncated" -> the same, ending in
+                 a cut UTF-8 sequence (as a process killed while writing leaves it)
 
 Every invocation appends an observation record (argv, env names, stdin,
 models.json) to ``observations.jsonl`` next to this script.
@@ -83,11 +89,20 @@ def main() -> int:
 
     if not step.get("no_guard"):
         write_audit({"seq": 1, "event": "guard_loaded", "policy_sha256": hashlib.sha256(raw_policy).hexdigest(), "role": role})
+    session_dir = Path(opt("--session-dir"))
+    session_dir.mkdir(parents=True, exist_ok=True)
+    if step.get("leak"):
+        models = json.loads((agent_dir / "models.json").read_text(encoding="utf-8"))
+        url = next(iter(models["providers"].values()))["baseUrl"]
+        leaked = json.dumps({"key": os.environ["AIDO_LITELLM_API_KEY"], "url": url}).encode("utf-8") + b"\n"
+        if step["leak"] == "truncated":
+            leaked += b"\xe2\x82"
+        (session_dir / f"leak-{index}.jsonl").write_bytes(leaked)
+        sys.stderr.buffer.write(leaked)
+        sys.stderr.buffer.flush()
     if step.get("sleep"):
         time.sleep(step["sleep"])
 
-    session_dir = Path(opt("--session-dir"))
-    session_dir.mkdir(parents=True, exist_ok=True)
     continued = opt("--session")
     if continued:
         session_id = Path(continued).name.split("_", 1)[1].rsplit(".", 1)[0]
@@ -128,6 +143,12 @@ def main() -> int:
                      "is_error": True, "sha256": None, "size": None})
         emit({"type": "tool_execution_start", "toolName": "edit", "args": {"path": rel}})
         emit({"type": "tool_execution_end", "toolName": "edit", "isError": True, "result": {}})
+    for n, rel in enumerate(step.get("blocked_writes") or []):
+        write_audit({"seq": 70 + n, "event": "tool_call", "tool": "write", "decision": "blocked", "path": rel,
+                     "reason": f"'{rel}' is not one of the authorized editable files", "terminate": False})
+        emit({"type": "tool_execution_start", "toolName": "write", "args": {"path": rel}})
+        emit({"type": "tool_execution_end", "toolName": "write", "isError": True,
+              "result": {"content": [{"type": "text", "text": "AIDO policy: not authorized"}]}})
     for rel, text in (step.get("generate") or {}).items():
         # A file that appears WITHOUT the agent's write tool (as a command would
         # generate it): no audit record.

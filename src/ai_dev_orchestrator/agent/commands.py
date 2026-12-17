@@ -19,6 +19,10 @@ Exit codes:
   it stopped (approve 3 cancelled / 0 rejected; run 2 not acceptable; accept
   as ``agent-accept``).
 - ``agent-init`` / ``agent-check``: 0 written / ready, 1 refused / not ready.
+- ``agent-plan`` (P1-AUTOPLAN-1): 0 a session awaiting approval was created,
+  1 refused, 3 cancelled or no usable plan. ``agent-do`` on a planning project
+  plans first (same exit codes as before; 3 when planning is cancelled).
+- ``agent-planning-consent``: 0 granted / revoked / shown, 1 refused, 3 cancelled.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from pathlib import Path
 
 import typer
 
+from ai_dev_orchestrator.agent import planning as pl
 from ai_dev_orchestrator.agent import run_dir as rd
 from ai_dev_orchestrator.agent import projects as pj
 from ai_dev_orchestrator.agent.session import (
@@ -62,7 +67,7 @@ def _require_terminal() -> None:
 
 
 def _read_task_interactively() -> bytes:
-    _echo("Describe the development task in plain language. Finish with a line containing only '.':")
+    _echo("Describe what you want developed, in plain language. Finish with a line containing only '.':")
     lines: list[str] = []
     while True:
         try:
@@ -85,6 +90,24 @@ def _choose_project() -> Path:
     if answer.isdigit() and 1 <= int(answer) <= len(rows):
         return Path(rows[int(answer) - 1]["path"])
     return pj.project_path(answer)
+
+
+def _is_planning_profile(config_path: Path) -> bool:
+    from ai_dev_orchestrator.agent.config import AgentConfigError, load_agent_config
+
+    try:
+        config, _ = load_agent_config(config_path)
+    except AgentConfigError:
+        return False
+    return config.is_v3 and config.planning is not None and config.task_scope is None
+
+
+def _task_bytes(task: str | None, task_file: Path | None) -> bytes:
+    if task is not None:
+        return task.encode("utf-8")
+    if task_file is not None:
+        return task_file.read_bytes()
+    return _read_task_interactively()
 
 
 def _accept_exit(answer: str) -> None:
@@ -234,8 +257,15 @@ def register_agent_commands(app: typer.Typer) -> None:
         task_file: Path = typer.Option(None, "--task-file", exists=True, dir_okay=False, help="Or read the task from a file."),
         transmit_approved_source: bool = typer.Option(False, "--transmit-approved-source", help="Consent to send repository source to the approved models."),
         real_agent: bool = typer.Option(False, "--real-agent", help="Consent to run the real harness and models."),
+        no_plan: bool = typer.Option(False, "--no-plan", help="Planning project: skip planning and use the whole project profile as the scope (manual workflow)."),
+        pairing: str = typer.Option("primary", "--pairing", help="Planning project: primary (as configured) or reverse (implementer and reviewer models swapped)."),
     ) -> None:
-        """One terminal session over the SAME steps and gates as agent-start,
+        """On a PLANNING project (agent-init --planning) AIDO first plans the task:
+        the read-only planner inspects the repository and proposes the files,
+        new files and tests; you adjust and continue in the terminal. Then the
+        session itself.
+
+        One terminal session over the SAME steps and gates as agent-start,
         agent-approve, agent-run and agent-accept: the plan is shown and needs
         your typed approval (approve, transmit, plaintext for http) before
         anything is sent, and nothing reaches your repository unless you type
@@ -247,21 +277,26 @@ def register_agent_commands(app: typer.Typer) -> None:
         if task is not None and task_file is not None:
             typer.echo("REFUSED [usage]: pass at most one of --task and --task-file.", err=True)
             raise typer.Exit(1)
+        if pairing not in ("primary", "reverse"):
+            typer.echo("REFUSED [usage]: --pairing must be primary or reverse.", err=True)
+            raise typer.Exit(1)
         _require_terminal()
         try:
             config_path = pj.project_path(project) if project else _choose_project()
-            if task is not None:
-                task_bytes = task.encode("utf-8")
-            elif task_file is not None:
-                task_bytes = task_file.read_bytes()
+            task_bytes = _task_bytes(task, task_file)
+            if _is_planning_profile(config_path) and not no_plan:
+                run = pl.plan_task(config_path, task_bytes, ask=input, out=_echo, pairing=pairing)
+                if run is None:
+                    raise typer.Exit(3)
             else:
-                task_bytes = _read_task_interactively()
-            run = start_session_text(config_path, task_bytes)
-            _echo(f"\nAgent session created: {run}\n")
+                if pairing != "primary":
+                    raise pl.PlanningRefused("usage", "--pairing needs a planning project (without --no-plan)")
+                run = start_session_text(config_path, task_bytes)
+                _echo(f"\nAgent session created: {run}\n")
             answer = approve_session(run, ask=input, out=_echo)
             if answer != "approve":
                 raise typer.Exit(3 if answer == "cancelled" else 0)
-            result = run_session(run, out=_echo)
+            result = run_session(run, out=_echo, ask=input)
             _echo("")
             if not result["acceptable"]:
                 _echo(status_text(run))
@@ -269,7 +304,7 @@ def register_agent_commands(app: typer.Typer) -> None:
             _echo("The session produced a verified candidate. Final decision:\n")
             answer = accept_session(run, ask=input, out=_echo)
             _echo(f"stage: {rd.derive_stage(run)}   (run directory: {run})")
-        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError) as exc:
+        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError, pl.PlanningRefused) as exc:
             _refused(exc)
         _accept_exit(answer)
 
@@ -283,8 +318,12 @@ def register_agent_commands(app: typer.Typer) -> None:
         editable: list[str] = typer.Option(..., "--editable", help="Editable scope: an exact tracked file, or dir/ for every tracked file under it. Repeatable."),
         create: list[str] = typer.Option([], "--create", help="Where NEW files may be created: dir/ or an exact new path. Repeatable."),
         tests_dir: str = typer.Option("tests", "--tests-dir", help="The tests directory (repo-relative)."),
-        implementer: str = typer.Option("minimax-m3", "--implementer", help="minimax-m3 (recommended), qwen3.8-27b or gpt-oss-20b."),
-        reviewer: str = typer.Option("qwen3.8-27b", "--reviewer", help="qwen3.8-27b (recommended), minimax-m3 or gpt-oss-20b."),
+        implementer: str = typer.Option(None, "--implementer", help="minimax-m3, qwen3.8-27b or gpt-oss-20b (default: minimax-m3; with --planning qwen3.8-27b)."),
+        reviewer: str = typer.Option(None, "--reviewer", help="qwen3.8-27b, minimax-m3 or gpt-oss-20b (default: qwen3.8-27b; with --planning minimax-m3)."),
+        planning: bool = typer.Option(False, "--planning", help="A planning project profile: the read-only planner derives each task's files and tests from your request; --editable/--create are then the CEILING."),
+        planner: str = typer.Option("qwen3.8-27b", "--planner", help="With --planning: the planner model."),
+        mandatory_test: list[str] = typer.Option([], "--mandatory-test", help="With --planning: a test target AIDO always verifies (repeatable)."),
+        protected: list[str] = typer.Option([], "--protected", help="With --planning: a path no task may change, not even by expansion (dir/ or exact; repeatable)."),
         max_rounds: int = typer.Option(2, "--max-rounds", help="Total correction budget (0-3)."),
         review_correction: bool = typer.Option(True, "--review-correction/--no-review-correction", help="Let a valid changes_requested review trigger a correction round."),
         allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Acknowledge a plaintext http endpoint (still typed again at every approval)."),
@@ -294,6 +333,11 @@ def register_agent_commands(app: typer.Typer) -> None:
         force: bool = typer.Option(False, "--force", help="Replace an existing project of this name."),
     ) -> None:
         """Offline. Writes %LOCALAPPDATA%\\AIDO\\agent-projects\\<name>.yaml after validating it."""
+        if not planning and (mandatory_test or protected):
+            typer.echo("REFUSED [usage]: --mandatory-test and --protected need --planning.", err=True)
+            raise typer.Exit(1)
+        implementer = implementer or ("qwen3.8-27b" if planning else "minimax-m3")
+        reviewer = reviewer or ("minimax-m3" if planning else "qwen3.8-27b")
         try:
             node_exe = str(node) if node else pj.default_node()
             pi_cli = str(pi_cli_js) if pi_cli_js else pj.default_pi_cli()
@@ -316,12 +360,17 @@ def register_agent_commands(app: typer.Typer) -> None:
                 runs_root=str(runs_root) if runs_root else str(Path(os.environ.get("LOCALAPPDATA") or Path.home(), "AIDO", "agent-runs", name)),
                 max_rounds=max_rounds,
                 on_review="auto" if review_correction else "off",
+                planner=planner if planning else None,
+                mandatory_targets=list(mandatory_test),
+                protected_paths=list(protected),
             )
             path = pj.write_project(name, cfg, force=force)
         except pj.ProjectError as exc:
             _refused(exc)
         _echo(f"Project '{name}' written: {path}")
         _echo("Check it with:  ai-dev-orchestrator agent-check --project " + name)
+        if planning:
+            _echo("Planning consent (once): ai-dev-orchestrator agent-planning-consent --project " + name)
         _echo("Then work with: ai-dev-orchestrator agent-do --project " + name + " --transmit-approved-source --real-agent")
 
     @app.command("agent-projects", short_help="List configured agent projects.")
@@ -332,7 +381,8 @@ def register_agent_commands(app: typer.Typer) -> None:
             return
         for r in rows:
             if r["valid"]:
-                _echo(f"{r['name']:<20} {r['implementer']} -> {r['reviewer']}   {r['workspace']}")
+                planner = f"plan {r['planner']}, " if r.get("planner") else ""
+                _echo(f"{r['name']:<20} {planner}{r['implementer']} -> {r['reviewer']}   {r['workspace']}")
             else:
                 _echo(f"{r['name']:<20} INVALID: {r['error']}")
 
@@ -348,3 +398,63 @@ def register_agent_commands(app: typer.Typer) -> None:
         _echo("READY" if ok else "NOT READY")
         if not ok:
             raise typer.Exit(1)
+
+    @app.command("agent-plan", short_help="Plan a task with the read-only planner; creates a session awaiting agent-approve.")
+    def agent_plan(
+        project: str = typer.Option(..., "--project", help="A planning project name or profile path."),
+        task: str = typer.Option(None, "--task", help="The development request (typed interactively when omitted)."),
+        task_file: Path = typer.Option(None, "--task-file", exists=True, dir_okay=False, help="Or read the request from a file."),
+        pairing: str = typer.Option("primary", "--pairing", help="primary (as configured) or reverse (implementer and reviewer swapped)."),
+        transmit_approved_source: bool = typer.Option(False, "--transmit-approved-source", help="Consent to send the request and let the planner read repository source."),
+        real_agent: bool = typer.Option(False, "--real-agent", help="Consent to run the real harness and planner model."),
+    ) -> None:
+        """Interactive. Needs the project planning consent or your per-task
+        approval before anything is sent. The planner can only read; the plan is
+        validated against the project profile and shown for your adjustment."""
+        if not (transmit_approved_source and real_agent):
+            typer.echo("REFUSED [consent_flags_missing]: pass both --transmit-approved-source and --real-agent.", err=True)
+            raise typer.Exit(1)
+        if task is not None and task_file is not None:
+            typer.echo("REFUSED [usage]: pass at most one of --task and --task-file.", err=True)
+            raise typer.Exit(1)
+        if pairing not in ("primary", "reverse"):
+            typer.echo("REFUSED [usage]: --pairing must be primary or reverse.", err=True)
+            raise typer.Exit(1)
+        _require_terminal()
+        try:
+            run = pl.plan_task(pj.project_path(project), _task_bytes(task, task_file), ask=input, out=_echo, pairing=pairing)
+        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError, pl.PlanningRefused) as exc:
+            _refused(exc)
+        if run is None:
+            raise typer.Exit(3)
+        _echo(status_text(run))
+
+    @app.command("agent-planning-consent", short_help="Grant, show or revoke a project's planning consent.")
+    def agent_planning_consent(
+        project: str = typer.Option(..., "--project", help="A planning project name or profile path."),
+        revoke: bool = typer.Option(False, "--revoke", help="Revoke the consent (kept as a record)."),
+        show: bool = typer.Option(False, "--show", help="Only show whether a valid consent exists (read-only)."),
+        valid_days: int = typer.Option(pl.DEFAULT_CONSENT_DAYS, "--valid-days", help="How long a new consent stays valid (1-365 days)."),
+    ) -> None:
+        """A project planning consent lets agent-do / agent-plan run the read-only
+        planner for this project without a per-task planning prompt (each task
+        still shows what is sent). It is bound to the exact project profile,
+        repository, planner model and endpoint, and expires."""
+        try:
+            path = pj.project_path(project)
+            if revoke and show:
+                raise pl.PlanningRefused("usage", "pass at most one of --revoke and --show")
+            if revoke:
+                pl.revoke_consent(path, out=_echo)
+                return
+            profile, raw = pl._load_profile(path)
+            if show:
+                record, why = pl.check_consent(path, profile, raw)
+                _echo(f"planning consent: {why}" + (f" (granted {record['granted_at']}, expires {record['expires_at']})" if record else ""))
+                return
+            _require_terminal()
+            answer = pl.grant_consent(path, ask=input, out=_echo, valid_days=valid_days)
+        except (AgentSessionRefused, pj.ProjectError, pl.PlanningRefused) as exc:
+            _refused(exc)
+        if answer == "cancelled":
+            raise typer.Exit(3)

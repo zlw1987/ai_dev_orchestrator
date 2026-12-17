@@ -23,6 +23,9 @@
 //     implementer's own tool really produced from one a command generated or
 //     changed afterwards. `aido_run_command` is a sequential tool, so Pi never
 //     runs a command concurrently with an edit/write of the same batch;
+//   * (v4, P1-AUTOPLAN-1) refuses a parameterized command run with fewer
+//     non-flag arguments than the profile's `min_args` (an argument-less run
+//     of a test profile is the whole suite);
 //   * appends every decision to an audit JSONL file AIDO reads afterwards.
 //
 // This is a policy layer inside the harness process, NOT a sandbox: Pi and
@@ -40,7 +43,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
-export const GUARD_VERSION = "aido-pi-guard.v3";
+export const GUARD_VERSION = "aido-pi-guard.v4";
 
 const PATH_READ_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const PATH_WRITE_TOOLS = new Set(["edit", "write"]);
@@ -215,7 +218,11 @@ export class Guard {
   validateArgs(id, args) {
     const spec = this.commands[id].parameters;
     if (!Array.isArray(args)) return "args must be a list of strings";
-    if (args.length === 0) return null;
+    const minArgs = spec && Number.isInteger(spec.min_args) ? spec.min_args : 0;
+    if (args.length === 0) {
+      if (minArgs > 0) return `needs at least ${minArgs} test target argument(s); running it without one is not authorized (use a specific test file or test id)`;
+      return null;
+    }
     if (!spec) return "this command accepts no arguments";
     if (args.length > spec.max_args) return `at most ${spec.max_args} arguments`;
     for (const a of args) {
@@ -229,6 +236,8 @@ export class Guard {
       const err = spec.kind === "pytest_node" ? this.checkNodeId(a, spec.prefixes) : this.checkModuleId(a, spec.prefixes);
       if (err !== null) return `argument '${a}': ${err}`;
     }
+    const targets = args.filter((a) => !a.startsWith("-")).length;
+    if (targets < minArgs) return `needs at least ${minArgs} test target argument(s), not only flags`;
     return null;
   }
 

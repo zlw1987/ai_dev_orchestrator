@@ -707,3 +707,76 @@ add, commit, push, branch or PR; arguments for AIDO's verification command;
 arbitrary flags or a shell; more than 3 correction rounds; a second or fallback
 model; automatic acceptance; an agent session against a real AMAX or
 production repository.
+
+## 20. DEC-AGENT-4 (PROPOSED, 2026-12-14; APPROVED by the PO 2026-12-14) — repository-aware task planning
+
+> **Approval record (2026-12-14).** The Product Owner approved, in writing in
+> the P1-AUTOPLAN-1 session ("Approve both"), the one-decision request at the
+> end of this section:
+> 1. DEC-AGENT-4, AG-15 to AG-19 below, as written;
+> 2. the P1-AUTOPLAN-1 live exercise on a fresh copy of the synthetic `ledger`
+>    repository, as described in `docs/P1_AUTOPLAN_1_HANDOFF.md` §8.
+>
+> Each live task still needs the PO's own typed decisions at the terminal
+> (planning consent or per-task planning approval, the session approval, and
+> `plaintext` for http) and the PO's own acceptance. The exercise runs from the
+> development checkout's virtual environment; the official runtime stays at
+> `ab8edfe`. Commit, push and promotion of this implementation are **not** part
+> of this approval and need their own PO decision.
+
+> **Prospective amendment.** §1–§19 are unchanged, including DEC-AGENT-1, -2
+> and -3 and their approval records. It applies only to configs that opt in
+> with the new schema `aido-agent-session-config.v3`. A `v1` or `v2` config
+> keeps exactly the DEC-AGENT-1/2/3 behaviour, and the manual `agent-start` /
+> `agent-do --no-plan` workflow is unchanged. CLAUDE.md is not edited; a
+> CLAUDE.md sync needs its own explicit authorization. Released run records
+> are not rewritten.
+
+| # | Amends | Its purpose | Smallest amendment |
+|---|---|---|---|
+| AG-15 | AG-5 and AG-6 (source disclosure; model calls only behind gated commands) | No model call or source disclosure without a human decision; registration authorizes nothing | Add a third model role, **planner**, that may only READ. It runs through the same Pi harness and guard as the other roles, in an AIDO-owned disposable copy of the tracked files at a pinned HEAD. It has read-only tools (`read`, `ls`, and `grep`/`find` when available), no edit or write tool, no command tool, and a guard policy with no editable, create or command entries and 0 command runs. After it ends, AIDO checks the copy; any change makes the plan invalid. The planner receives the request text, a file listing, the profile's ceilings and command descriptions, and whatever tracked files it chooses to read. **Authority comes before any transmission** and is one of two things. (a) A **project planning consent**, granted interactively with `agent-planning-consent` (typed `grant`, then `transmit`, then `plaintext` for http). It is bound to the exact profile bytes (SHA-256), the profile path, the workspace, the planner model and the endpoint authority. It expires after 90 days by default (1–365), is revoked with `--revoke` (the record is archived, never deleted), and becomes **stale** on any change to what it binds. (b) A **per-task planning approval**, typed at the terminal (`plan`, `transmit`, and `plaintext` for http), valid for 60 minutes. Either is re-checked before every planner round. Registering a project (`agent-init --planning`) authorizes nothing. `agent-plan` and a planning `agent-do` also need `--transmit-approved-source` and `--real-agent`. Every task shows the disclosure again |
+| AG-16 | AG-1 and AG-11 (scope fixed in the approved plan) | A model can never widen its own authority | A `v3` **project profile** is a ceiling: editable paths, create paths, protected paths, command profiles, mandatory verification targets, plan size limits, and the correction and scope-expansion bounds. For each task the planner proposes a narrower **task scope**: files to modify, entries to create, verification targets and extra commands. Its reply is one JSON object between two marker lines, checked by a strict schema. It is **rejected, never repaired**. AIDO validates every item against the trusted profile and the pinned tree: an existing UTF-8 tracked file, a plain repo-relative path, not protected, not a cache location, and a target that resolves to a real test. An invalid item makes the plan invalid. An item outside the ceiling is marked and needs an explicit human `expand` (protected paths never). The human sees the plan and may edit it in the terminal; each edit is re-validated. AIDO then derives a task config (schema `v3` plus `task_scope`, binding the planning id, profile digest, scope digest, request digest and planned HEAD) and starts an ordinary session from it. The released lifecycle applies unchanged: one typed session approval, implementer, AIDO verification in a fresh copy, independent review, bounded correction, and the final human decision. The **original request is authoritative**: it is kept verbatim and placed first in the task text, before the approved plan |
+| AG-17 | AG-11 and AG-2 (a scope violation fails the session) | Out-of-scope needs are surfaced and decided, never silently granted | If the implementer's write to a path outside the task scope is blocked by the guard, AIDO surfaces it after that round. Only when a human is at the terminal (`agent-do`), and only within `planning.max_run_scope_expansions` (default 3, at most 10), the human types `allow` (inside the profile ceiling) or `expand` (any file outside it). Anything else is a recorded deny. A protected path or a non-plain path can never be granted. Each decision is a write-once record bound to the run and its plan. The same Pi session resumes with only the granted files, so completed work is kept and nothing restarts. Acceptance re-checks every record's digest and binding. `agent-run` without a terminal never asks and never grants; it reports the request. A denied request is not resumed |
+| AG-18 | AG-3 and AG-12 (fixed command profiles; AIDO's verification takes no arguments) | No model-chosen program or flag; mandatory checks cannot be dropped; no accidental full-suite runs | A `v3` profile may name `planning.verify_with`: one parameterized command profile. **AIDO's verification** for a planned task is then that profile's fixed argv followed by the profile's **mandatory targets** and the approved planned targets. Each is validated statically against the parameter kind and prefixes, and checked to exist in the pinned tree. No flag, no other argument and no other program is ever possible. Mandatory targets cannot be removed by the planner or the human. A plan with no targets verifies with the profile's whole verification command. A command profile may declare `parameters.min_args` (`v2`/`v3`, at most `max_args`). The guard then refuses a run with fewer non-flag targets, so an argument-less `test_one` can no longer run the whole suite (the Task-01b defect). Generated profiles set `min_args: 1` |
+| AG-19 | AG-4 and the reviewer's "no fix-your-JSON round trip" rule, for the planner only | A bounded planner, no self-repair of authority | A planner round is at most **two** attempts. Only a completed reply that was rejected (bad envelope, JSON or schema) may get ONE continuation in the same Pi session. That continuation states AIDO's rejection reasons and asks for a complete new reply; AIDO never edits the reply. A stall, provider error or budget exhaustion is terminal. The human may ask for a new round (`replan <feedback>`) up to 3 rounds. This **differs** from the controlled reviewer's rule, and that is deliberate: a plan grants nothing until a human approves it, and every item is validated anyway. The planner may share a model with the implementer or reviewer; the roles stay distinct (different tools, policy and prompts) |
+
+**Model pairing.** The default planning profile is planner `qwen3.8-27b`,
+implementer `qwen3.8-27b` and reviewer `minimax-m3`. The reverse pairing
+(`--pairing reverse`, or `pairing reverse` in the plan) swaps the implementer
+and reviewer models for one task. The human sees and approves it; the profile
+is not edited. ROLE, HARNESS (Pi), BACKEND (LiteLLM) and MODEL stay separate
+settings.
+
+**Approval request (one decision).** The PO is asked to approve, in writing:
+1. DEC-AGENT-4, AG-15 to AG-19 above, as written;
+2. the P1-AUTOPLAN-1 live exercise, as described in `docs/P1_AUTOPLAN_1_HANDOFF.md` §8:
+   - The repository is a **fresh copy** of the DEC-AGENT-3 synthetic `ledger`
+     repository (built by `experiments/p1_daily_pilot/build_pilot.py`;
+     non-production, no AMAX data).
+   - Two natural-language requests run on one planning profile.
+   - The planner (`qwen3.8-27b`) reads that repository's tracked files. Its
+     tracked files go to `qwen3.8-27b` (planner and implementer) and
+     `minimax-m3` (reviewer) at the configured LiteLLM endpoint, over
+     **plaintext HTTP** if that endpoint is http.
+   - The hidden acceptance tests stay outside the repository and are never sent.
+   - It runs from the development checkout's virtual environment, so the
+     official runtime is not touched.
+
+Each live task still needs the PO's own typed decisions at the terminal and
+the PO's own acceptance. Commit, push and promotion need their own PO decision.
+
+**Not claimed:** that a read-only tool set makes the planner harmless (it
+still discloses what it reads); that Pi, the guard or the commands are a
+sandbox; that a plan is correct, complete or safe; that the account name in a
+consent identifies a person, or that a same-account process cannot forge or
+copy a consent file (A-19); that AIDO's deadline stops backend inference; that
+the material sent is secret-free.
+
+**Still not authorized:** everything in §17–§19's lists; a planner that can
+write, run commands or change configuration; planning without consent or a
+per-task approval; a plan that becomes authority without the human's session
+approval; an automatic scope expansion; a grant of a protected path; arguments
+for AIDO's verification other than validated targets of the `verify_with`
+profile; more than 3 planner rounds or 2 attempts per round; a second or
+fallback model; automatic acceptance; Git add, commit, push, branch or PR; an
+agent or planner session against a real AMAX or production repository.

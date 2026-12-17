@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from ai_dev_orchestrator.agent.config import SCHEMA_V2, AgentConfigError, AgentSessionConfig, load_agent_config
+from ai_dev_orchestrator.agent.config import SCHEMA_V2, SCHEMA_V3, AgentConfigError, AgentSessionConfig, load_agent_config
 
 
 def _safe_home() -> Path | None:
@@ -78,6 +78,10 @@ IMPLEMENTER_BUDGETS = {"wall_clock_seconds": 3600, "idle_timeout_seconds": 600, 
                        "max_tool_calls": 200, "max_command_runs": 20}
 REVIEWER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 20,
                     "max_tool_calls": 40, "max_command_runs": 0}
+# P1-AUTOPLAN-1: the read-only planner reads, it never runs a command.
+PLANNER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 40,
+                   "max_tool_calls": 120, "max_command_runs": 0}
+PLANNING_PAIRING = ("qwen3.8-27b", "qwen3.8-27b", "minimax-m3")  # planner, implementer, reviewer
 TEST_RUNNERS = ("unittest", "pytest")
 DEFAULT_PI_CLI = Path(os.environ.get("APPDATA") or "", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
 
@@ -118,10 +122,13 @@ def list_projects() -> list[dict]:
     if PROJECTS_ROOT is None or not PROJECTS_ROOT.is_dir():
         return rows
     for path in sorted(PROJECTS_ROOT.glob("*.yaml")):
+        if path.name.startswith("."):
+            continue
         try:
             config, _ = load_agent_config(path)
             rows.append({"name": path.stem, "path": str(path), "workspace": config.workspace_path,
-                         "implementer": config.implementer.model, "reviewer": config.reviewer.model, "valid": True})
+                         "implementer": config.implementer.model, "reviewer": config.reviewer.model,
+                         "planner": config.planner.model if config.planner is not None else None, "valid": True})
         except AgentConfigError as exc:
             rows.append({"name": path.stem, "path": str(path), "valid": False, "error": str(exc)[:200]})
     return rows
@@ -184,8 +191,15 @@ def build_project_config(
     max_rounds: int,
     on_review: str,
     test_timeout_seconds: int = 600,
+    planner: str | None = None,
+    mandatory_targets: list[str] | None = None,
+    protected_paths: list[str] | None = None,
 ) -> dict:
-    for label, model in (("implementer", implementer), ("reviewer", reviewer)):
+    """``planner`` set (P1-AUTOPLAN-1): a schema v3 planning PROFILE. Its
+    editable and create entries are the authority ceiling; each task's scope is
+    planned. ``test_one`` then requires at least one test target, and AIDO's
+    task verification is ``test_one``'s fixed argv plus the planned targets."""
+    for label, model in (("implementer", implementer), ("reviewer", reviewer), *((("planner", planner),) if planner else ())):
         if model not in MODEL_PRESETS:
             raise ProjectError("model_unknown", f"--{label} must be one of {', '.join(MODEL_PRESETS)} (edit the YAML for others)")
     commands, verification = _commands(test_runner, python, tests_dir, test_timeout_seconds)
@@ -205,6 +219,17 @@ def build_project_config(
     }
     if create:
         cfg["create"] = {"paths": create}
+    if planner:
+        cfg["schema"] = SCHEMA_V3
+        cfg["commands"]["test_one"]["parameters"]["min_args"] = 1
+        cfg["planner"] = {**MODEL_PRESETS[planner], "budgets": dict(PLANNER_BUDGETS)}
+        cfg["planning"] = {
+            "verify_with": "test_one",
+            "mandatory_targets": list(mandatory_targets or []),
+            "protected_paths": list(protected_paths or []),
+        }
+    elif mandatory_targets or protected_paths:
+        raise ProjectError("usage", "mandatory targets and protected paths need a planning project")
     if tools_bin_dir:
         cfg["harness"]["tools_bin_dir"] = tools_bin_dir
     if allow_insecure_http:
@@ -219,6 +244,8 @@ HEADER = """\
 # editable_paths: 'dir/' = every tracked file under it; create.paths: where NEW files may be added.
 # commands.test_one: the agent may append the listed kind of arguments; AIDO's verification is 'tests'.
 # correction: one total budget; on_review: auto = a valid changes_requested review may trigger a round.
+# Schema v3 (planning profile): editable_paths/create are the CEILING; the planner derives each task's
+# scope; planning.mandatory_targets are always verified; planning.protected_paths are never changed.
 """
 
 
@@ -277,6 +304,7 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
         observe_workspace,
         resolve_editable,
         tracked_in_create_scope,
+        unprotected_create_paths,
     )
 
     lines: list[str] = []
@@ -292,17 +320,38 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
     except AgentConfigError as exc:
         return False, [f"[FAIL] {exc}"]
     lines.append(f"[OK]   config {path} ({config.schema_})")
-    lines.append(f"       implementer {config.implementer.model} -> reviewer {config.reviewer.model}"
-                 + ("  (recommended pairing)" if (config.implementer.model, config.reviewer.model) == RECOMMENDED_PAIRING else ""))
+    if config.planner is not None:
+        lines.append(f"       planner {config.planner.model} (read-only), implementer {config.implementer.model} -> "
+                     f"reviewer {config.reviewer.model}"
+                     + ("  (PO primary pairing)" if (config.planner.model, config.implementer.model, config.reviewer.model) == PLANNING_PAIRING else "")
+                     + "; reverse pairing selectable per task (--pairing reverse)")
+    else:
+        lines.append(f"       implementer {config.implementer.model} -> reviewer {config.reviewer.model}"
+                     + ("  (recommended pairing)" if (config.implementer.model, config.reviewer.model) == RECOMMENDED_PAIRING else ""))
     try:
         obs = observe_workspace(config)
-        scope = resolve_editable(obs, list(config.editable_paths))
+        scope = resolve_editable(obs, list(config.editable_paths), config.protected_paths)
         lines.append(f"[OK]   repository {obs.root} clean at {obs.head[:12]}, {len(obs.tracked)} tracked files")
         lines.append(f"[OK]   editable: {len(scope.paths)} file(s) from {', '.join(config.editable_paths)}"
-                     + (f"; {len(scope.excluded_not_utf8)} non-UTF-8 excluded" if scope.excluded_not_utf8 else ""))
+                     + (f"; {len(scope.excluded_not_utf8)} non-UTF-8 excluded" if scope.excluded_not_utf8 else "")
+                     + (f"; {len(scope.excluded_protected)} protected excluded" if scope.excluded_protected else ""))
+        create_paths = unprotected_create_paths(config)
         if config.create is not None:
-            lines.append(f"[OK]   create scope: {', '.join(config.create.paths)} "
-                         f"({len(tracked_in_create_scope(obs.tracked, config.create_paths))} tracked file(s) there are protected)")
+            lines.append(f"[OK]   create scope: {', '.join(create_paths) or 'none'} "
+                         f"({len(tracked_in_create_scope(obs.tracked, create_paths))} tracked file(s) there are protected)")
+        if config.planning is not None:
+            from ai_dev_orchestrator.agent import planning as pl
+
+            facts = pl._facts(config, obs, scope, Path(obs.root))
+            pc = config.planning
+            lines.append(f"[OK]   planning: ceiling {len(scope.paths)} editable file(s); verify with "
+                         f"{pc.verify_with or config.verification.command}; protected: {', '.join(pc.protected_paths) or 'none'}")
+            for t in pc.mandatory_targets:
+                status, note = pl.check_target(t, facts, config, [])
+                if status == "ok":
+                    lines.append(f"[OK]   mandatory verification target {t}")
+                else:
+                    bad(f"mandatory verification target {t}: {note}")
     except AgentWorkspaceRefused as exc:
         bad(f"repository: {exc} [{exc.category}]")
     try:
@@ -334,4 +383,13 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
         lines.append(f"[OK]   {KEY_ENV} is set (value not read)")
     else:
         bad(f"{KEY_ENV} is not set in this environment")
+    if config.planning is not None and config.task_scope is None:
+        from ai_dev_orchestrator.agent import planning as pl
+
+        record, why = pl.check_consent(path, config, _raw)
+        if record is not None:
+            lines.append(f"[OK]   planning consent valid until {record['expires_at']}")
+        else:
+            lines.append(f"[INFO] planning consent: {why} (each task will ask for a planning approval; "
+                         "grant one with agent-planning-consent)")
     return ok, lines

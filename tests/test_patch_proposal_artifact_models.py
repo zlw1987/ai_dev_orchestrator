@@ -1384,6 +1384,12 @@ EXPECTED_COMMANDS = [
     "agent-init",
     "agent-projects",
     "agent-check",
+    # P1-AUTOPLAN-1 (DEC-AGENT-4, PROPOSED). agent-plan runs the read-only planner
+    # (repository-aware, under a planning consent or a per-task approval) and
+    # produces an ordinary session awaiting agent-approve; agent-planning-consent
+    # grants or revokes the project-level planning consent. No Git write.
+    "agent-plan",
+    "agent-planning-consent",
 ]
 
 
