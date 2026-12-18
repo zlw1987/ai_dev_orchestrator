@@ -74,13 +74,21 @@ MODEL_PRESETS: dict[str, dict] = {
 }
 REVIEWER_TOOLS = {"gpt-oss-20b": "none"}
 RECOMMENDED_PAIRING = ("minimax-m3", "qwen3.8-27b")
-IMPLEMENTER_BUDGETS = {"wall_clock_seconds": 3600, "idle_timeout_seconds": 600, "max_turns": 80,
-                       "max_tool_calls": 200, "max_command_runs": 20}
-REVIEWER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 20,
-                    "max_tool_calls": 40, "max_command_runs": 0}
+# Per-role defaults written into a NEW project profile (every profile keeps its
+# own explicit budgets; edit them per role in the YAML). P1-DAILY-RELIABILITY:
+# the first real aido-self session showed a fast model spending one turn per
+# tool call, so turn budgets of 40 (planner) and 20 (reviewer) ended productive
+# read-only investigations after 50 s and 18 s. The wall-clock deadline and the
+# idle timeout stay the bounds on time; the turn and tool-call budgets bound
+# activity, with room for about two tool calls per turn. Correction rounds run
+# under the implementer's per-round budget (each round is a new Pi launch).
+IMPLEMENTER_BUDGETS = {"wall_clock_seconds": 3600, "idle_timeout_seconds": 600, "max_turns": 100,
+                       "max_tool_calls": 250, "max_command_runs": 20}
+REVIEWER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 80,
+                    "max_tool_calls": 160, "max_command_runs": 0}
 # P1-AUTOPLAN-1: the read-only planner reads, it never runs a command.
-PLANNER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 40,
-                   "max_tool_calls": 120, "max_command_runs": 0}
+PLANNER_BUDGETS = {"wall_clock_seconds": 1800, "idle_timeout_seconds": 600, "max_turns": 80,
+                   "max_tool_calls": 200, "max_command_runs": 0}
 PLANNING_PAIRING = ("qwen3.8-27b", "qwen3.8-27b", "minimax-m3")  # planner, implementer, reviewer
 TEST_RUNNERS = ("unittest", "pytest")
 DEFAULT_PI_CLI = Path(os.environ.get("APPDATA") or "", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
@@ -298,6 +306,7 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
         _validate_commands,
         check_base_url,
         command_parameters_text,
+        command_requirement_text,
     )
     from ai_dev_orchestrator.agent.workspace import (
         AgentWorkspaceRefused,
@@ -358,7 +367,14 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
         _validate_commands(config)
         for cid, p in config.commands.items():
             extra = command_parameters_text(p)
-            lines.append(f"[OK]   command {cid}: {p.executable}" + (f"  (agent may append {extra})" if extra else ""))
+            required = command_requirement_text(p)
+            if extra and required:
+                note = f"  (agent must append {extra}; {required})"
+            elif extra:
+                note = f"  (agent may append {extra})"
+            else:
+                note = ""
+            lines.append(f"[OK]   command {cid}: {p.executable}" + note)
     except AgentSessionRefused as exc:
         bad(f"commands: {exc}")
     try:

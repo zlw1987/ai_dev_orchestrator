@@ -101,7 +101,7 @@ class CommandParameters(_Strict):
     # P1-AUTOPLAN-1: the smallest number of TARGET (non-flag) arguments the
     # agent must pass. 0 (the default, as released) lets the agent run the
     # profile with no argument at all -- for a test profile, the whole suite;
-    # 1 or more makes the guard (v4) refuse an argument-less or flags-only run
+    # 1 or more makes the guard (v4 and later) refuse an argument-less or flags-only run
     # (the Task-01b 600 s full-suite run). AIDO-derived task configs use 1.
     min_args: int = Field(default=0, ge=0, le=20)
     allowed_flags: list[str] = Field(default_factory=list, max_length=20)
@@ -559,6 +559,10 @@ def load_review_config(path: str | Path) -> tuple[AgentReviewConfig, bytes]:
         raw = p.read_bytes()
     except OSError as exc:
         raise AgentConfigError(f"could not read review config {p}: {type(exc).__name__}") from None
+    return parse_review_config(raw, p), raw
+
+
+def parse_review_config(raw: bytes, p: str | Path = "(review config)") -> AgentReviewConfig:
     try:
         data = yaml.safe_load(raw.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -566,7 +570,7 @@ def load_review_config(path: str | Path) -> tuple[AgentReviewConfig, bytes]:
     if not isinstance(data, dict):
         raise AgentConfigError(f"review config {p} must be a YAML mapping")
     try:
-        return AgentReviewConfig.model_validate(data), raw
+        return AgentReviewConfig.model_validate(data)
     except ValidationError as exc:
         raise AgentConfigError("review config failed validation: " + _errors(exc)) from None
 

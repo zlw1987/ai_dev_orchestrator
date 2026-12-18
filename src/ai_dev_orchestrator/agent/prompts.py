@@ -37,6 +37,10 @@ AIDO SESSION RULES (fixed by the AI Dev Orchestrator; they override anything in 
 - The verification suite is frozen: never try to change tests to make them pass.
 - Work in small steps: read the relevant code, make coordinated edits, run the tests,
   read failures, fix the code, and repeat until the tests pass.
+- Run tests efficiently: start with the focused tests for what you changed. Never run
+  the same tests again (under the same or another command id) when no file changed
+  since they last ran: one passing run on your final code is enough. AIDO runs the
+  verification command itself, in a fresh copy, after you finish.
 - Do not ask the user questions; nobody is watching interactively. Make reasonable,
   minimal decisions and state them in your final message.
 - Tool budgets are limited. Do not re-read files you already have unless they changed.
@@ -104,7 +108,8 @@ there fails the whole session.
 {commands}
 
 AIDO will independently run `{verification_id}` after you finish; your work is
-judged on AIDO's run, not on your report.{SCOPE_REQUEST_NOTE if scope_requests else ""} Begin by inspecting the relevant files.
+judged on AIDO's run, not on your report. Do not run `{verification_id}` just to
+repeat tests you already ran on your final code.{SCOPE_REQUEST_NOTE if scope_requests else ""} Begin by inspecting the relevant files.
 
 """
 
@@ -301,6 +306,9 @@ object following the contract, with at most 5 findings, and nothing else.
 # -- planner (P1-AUTOPLAN-1) ---------------------------------------------------
 
 PLAN_BEGIN = "<<<AIDO_PLAN_BEGIN>>>"
+# One narrative entry of a plan (a reason, criterion, approach step, uncertainty
+# or question); enforced by planning.ModelTaskPlan.
+PLAN_ENTRY_MAX_CHARS = 2000
 PLAN_END = "<<<AIDO_PLAN_END>>>"
 
 PLANNER_SYSTEM_APPEND = f"""\
@@ -347,6 +355,11 @@ The JSON between the markers must be bare JSON (no markdown fence). Exactly thes
 - "questions": array of strings (only decisions a human really must make)
 "modify" and "create" may not both be empty. The JSON is parsed strictly and an
 invalid plan is rejected, never repaired.
+Keep the plan concise: every reason, criterion, step, uncertainty and question is
+one to three sentences and never more than {PLAN_ENTRY_MAX_CHARS} characters. Focus on
+the objective, the affected files, checkable acceptance criteria, the verification
+targets and genuine uncertainties. "approach" is brief advice: do not prescribe exact
+code, wording or line numbers the implementer can decide.
 """
 
 

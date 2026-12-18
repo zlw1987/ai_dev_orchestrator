@@ -143,8 +143,17 @@ def env(tmp_path: Path):
 
 
 def _answers(*values):
+    # An exhausted script is the end of input (as at a closed terminal): the
+    # shared prompt helper treats it as an interruption, never as a decision.
     it = iter(values)
-    return lambda _prompt: next(it)
+
+    def ask(_prompt):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError from None
+
+    return ask
 
 
 def _approved_run(e, **overrides) -> Path:
@@ -371,7 +380,7 @@ def test_reviewer_stall_means_no_review_and_stronger_acceptance(env):
     assert result["acceptable"] is True and result["review"]["status"] == "unavailable"
     assert len(result["review"]["attempts"]) == 1  # a stall is never retried
     assert accept_session(run, ask=_answers("accept"), out=lambda s: None) == "cancelled"
-    assert accept_session(run, ask=_answers("accept-without-review"), out=lambda s: None) == "accept"
+    assert accept_session(run, ask=_answers("accept-without-review", "y"), out=lambda s: None) == "accept"
     assert (env.repo / "calc" / "ops.py").read_text(encoding="utf-8") == OPS_DONE
 
 

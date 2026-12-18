@@ -165,3 +165,85 @@ def test_command_runs_fixed_argv_with_minimal_env_cap_and_timeout(ws, tmp_path):
     assert big["truncated"] is True and len(big["text"]) == 100
     assert slow["timedOut"] is True and slow["exitCode"] is None
     assert tool == {"toolName": "aido_run_command", "enum": ["hello", "big", "slow"]}
+
+
+GA1_DRIVER = r"""
+import { pathToFileURL } from "node:url";
+const [guardPath, policyJson, casesJson] = process.argv.slice(2);
+const { Guard, commandToolDefinition, GUARD_VERSION } = await import(pathToFileURL(guardPath).href);
+const guard = new Guard(JSON.parse(policyJson));
+const decisions = JSON.parse(casesJson).map((c) => {
+  const d = guard.decide(c.tool, c.input, "id");
+  return d === undefined ? "allow" : "block:" + d.reason;
+});
+console.log(JSON.stringify({ version: GUARD_VERSION, description: commandToolDefinition(guard).description, decisions }));
+"""
+
+
+def test_ga1_descriptions_state_min_args_like_aido_and_refusals_are_unchanged(ws, tmp_path):
+    """GA-1 (P1-DAILY-RELIABILITY): a command that needs targets is described
+    as requiring them, in AIDO's own words, while what the guard allows or
+    refuses is exactly v4's (wording only)."""
+    from types import SimpleNamespace
+
+    from ai_dev_orchestrator.agent.config import CommandParameters
+    from ai_dev_orchestrator.agent.session import command_descriptions
+
+    noop = [sys.executable, "-c", "pass"]
+    specs = {
+        "test_one": {"kind": "pytest_node", "prefixes": ["tests/"], "max_args": 3, "min_args": 1, "allowed_flags": ["-x"]},
+        "unit": {"kind": "python_module", "prefixes": ["tests."], "max_args": 2, "min_args": 2},
+        "legacy": {"kind": "pytest_node", "prefixes": ["tests/"], "max_args": 3},
+    }
+    commands = {cid: {"argv": noop, "timeout_seconds": 5, "max_output_bytes": 100, "description": f"run {cid}", "parameters": spec}
+                for cid, spec in specs.items()}
+    commands["fixed"] = {"argv": noop, "timeout_seconds": 5, "max_output_bytes": 100, "description": "run fixed"}
+    policy = _policy(ws, tmp_path, schema="aido-agent-guard-policy.v2", allowed_tools=["aido_run_command"],
+                     create_paths=[], commands=commands, max_command_runs=20)
+    cases = [
+        {"tool": "aido_run_command", "input": {"command_id": "test_one"}},
+        {"tool": "aido_run_command", "input": {"command_id": "test_one", "args": ["-x"]}},
+        {"tool": "aido_run_command", "input": {"command_id": "test_one", "args": ["tests/test_a.py", "-x"]}},
+        {"tool": "aido_run_command", "input": {"command_id": "unit"}},
+        {"tool": "aido_run_command", "input": {"command_id": "unit", "args": ["tests.test_a"]}},
+        {"tool": "aido_run_command", "input": {"command_id": "unit", "args": ["tests.test_a", "tests.test_b"]}},
+        {"tool": "aido_run_command", "input": {"command_id": "legacy"}},
+        {"tool": "aido_run_command", "input": {"command_id": "fixed"}},
+    ]
+    driver = tmp_path / "ga1.mjs"
+    driver.write_text(GA1_DRIVER, encoding="utf-8")
+    proc = subprocess.run([NODE, str(driver), str(GUARD), json.dumps(policy), json.dumps(cases)],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["version"] == "aido-pi-guard.v5"
+
+    # Enforcement: exactly v4's decisions (only the refusal wording changed).
+    d = got["decisions"]
+    assert d[0].startswith("block:") and "needs at least 1 target argument(s); running it without one is not authorized" in d[0]
+    assert "use a specific test file or test id" in d[0] and "test target" not in d[0]
+    assert d[1].startswith("block:") and "needs at least 1 target argument(s), not only flags" in d[1]
+    assert d[2] == "allow"
+    assert d[3].startswith("block:") and "use a specific module or test id" in d[3]
+    assert d[4].startswith("block:") and "needs at least 2 target argument(s)" in d[4]
+    assert d[5] == "allow" and d[6] == "allow" and d[7] == "allow"
+
+    # Description: required targets stated; identical to AIDO's own wording.
+    desc = got["description"]
+    aido = command_descriptions(SimpleNamespace(commands={
+        cid: SimpleNamespace(description=c["description"],
+                             parameters=CommandParameters(**c["parameters"]) if "parameters" in c else None)
+        for cid, c in commands.items()
+    }))
+    for cid in ("test_one", "unit"):
+        assert f"{cid}: {aido[cid]}" in desc
+        assert "requires at least" in aido[cid] and "running it without one is refused" in aido[cid]
+    assert "test_one: run test_one (requires at least 1 and up to 3 args: pytest node ids" in desc
+    assert "unit: run unit (requires at least 2 and up to 2 args: dotted module/test ids under tests.;" in desc
+    assert "legacy: run legacy (optional args: up to 3 pytest node ids" in desc and "no args = the full command" in desc
+    assert "fixed: run fixed (no arguments)" in desc
+    # The misleading v4 wording never appears for a command that needs targets.
+    for part in desc.split("; "):
+        if part.startswith(("test_one:", "unit:")):
+            assert "optional" not in part and "full command" not in part
+

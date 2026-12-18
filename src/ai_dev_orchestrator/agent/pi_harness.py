@@ -386,6 +386,12 @@ class HarnessOutcome:
     tool_errors: int = 0
     blocked_tool_calls: int = 0
     command_runs: int = 0
+    # P1-DAILY-RELIABILITY: tool results Pi marked as errors that were NOT the
+    # guard's policy refusals (e.g. an invalid grep pattern, a missing file), and
+    # tool starts identical (tool + arguments) to an earlier start in this
+    # session. Observations only; neither ends a session.
+    failed_tool_calls: int = 0
+    repeated_tool_calls: int = 0
     last_stop_reason: str | None = None
     error_message: str | None = None
     usage_input_tokens: int | None = None
@@ -497,7 +503,8 @@ def run_pi_session(
         threading.Thread(target=read, daemon=True).start()
 
         state = {
-            "events": 0, "turns": 0, "assistant": 0, "tools": {}, "tool_errors": 0, "blocked": 0,
+            "events": 0, "turns": 0, "assistant": 0, "tools": {}, "tool_errors": 0, "refusals": 0, "blocked": 0,
+            "calls_seen": {}, "repeats": 0,
             "stop": None, "error": None, "in": 0, "out": 0, "usage_seen": False,
             "retries": 0, "compactions": 0, "session_id": None, "settled": False, "final_text": "",
             "last_tool": started,
@@ -613,6 +620,8 @@ def run_pi_session(
         tool_errors=state["tool_errors"],
         blocked_tool_calls=blocked,
         command_runs=command_runs,
+        failed_tool_calls=max(0, state["tool_errors"] - state["refusals"]),
+        repeated_tool_calls=state["repeats"],
         last_stop_reason=state["stop"],
         error_message=(state["error"][:500] if state["error"] else None),
         usage_input_tokens=state["in"] if state["usage_seen"] else None,
@@ -652,12 +661,19 @@ def _absorb(event: dict, state: dict) -> None:
             state["final_text"] = _assistant_text(message)
     elif kind == "tool_execution_start":
         state["last_tool"] = time.monotonic()
+        seen = state.setdefault("calls_seen", {})
+        signature = _call_signature(event)
+        seen[signature] = seen.get(signature, 0) + 1
+        if seen[signature] > 1:
+            state["repeats"] = state.get("repeats", 0) + 1
     elif kind == "tool_execution_end":
         state["last_tool"] = time.monotonic()
         name = str(event.get("toolName"))
         state["tools"][name] = state["tools"].get(name, 0) + 1
         if event.get("isError"):
             state["tool_errors"] += 1
+            if is_policy_refusal(event):
+                state["refusals"] = state.get("refusals", 0) + 1
     elif kind == "auto_retry_start":
         state["retries"] += 1
     elif kind == "compaction_start":
@@ -675,12 +691,55 @@ def _result_text(result) -> str:
     return ""
 
 
+POLICY_PREFIX = "AIDO policy:"
+
+
+def _call_signature(event: dict) -> str:
+    args = event.get("args") if isinstance(event.get("args"), dict) else {}
+    try:
+        encoded = json.dumps(args, sort_keys=True, ensure_ascii=True)
+    except (TypeError, ValueError):
+        encoded = repr(args)
+    return f"{event.get('toolName')}\u0000{encoded}"
+
+
+def is_policy_refusal(event: dict) -> bool:
+    """Whether a ``tool_execution_end`` is the GUARD's refusal of the call.
+
+    Pi turns a guard ``block`` into an error result whose text IS the guard's
+    reason (``createErrorToolResult(reason)``), and the command tool's own
+    argument re-check returns ``details.refused``. So a refusal is an error (or
+    refused) result whose text STARTS with the guard's prefix. A successful
+    tool result that merely contains the prefix somewhere — reading
+    ``pi_guard.js`` or a test that quotes a refusal — is file content, never a
+    refusal (P1-DAILY-RELIABILITY: the first aido-self planner session reported
+    two such reads as BLOCKED)."""
+    if event.get("type") != "tool_execution_end":
+        return False
+    result = event.get("result")
+    if not _result_text(result).lstrip().startswith(POLICY_PREFIX):
+        return False
+    if event.get("isError"):
+        return True
+    details = result.get("details") if isinstance(result, dict) else None
+    return str(event.get("toolName")) == COMMAND_TOOL and isinstance(details, dict) and details.get("refused") is True
+
+
+def _error_reason(text: str, limit: int = 240) -> str:
+    """A one-line summary of a tool's own error text (never model text)."""
+    parts = [" ".join(line.split()) for line in text.splitlines()]
+    joined = " / ".join(p for p in parts if p)
+    return joined if len(joined) <= limit else joined[: limit - 3] + "..."
+
+
 def describe_event(event: dict, state: dict) -> str | None:
     """One concise, observable progress line for a Pi event, or None.
 
     Facts only: which tool ran on what, a command's exit code, a blocked or
     failed tool, a finished model reply with its stop reason and reported
-    output tokens. Never model text, never reasoning."""
+    output tokens. Never model text, never reasoning. A tool's ordinary output
+    is never inspected for policy text: only a refusal-shaped result
+    (:func:`is_policy_refusal`) is reported as BLOCKED."""
     kind = event.get("type")
     if kind == "tool_execution_start":
         name = str(event.get("toolName"))
@@ -696,14 +755,17 @@ def describe_event(event: dict, state: dict) -> str | None:
             target = "pattern " + repr(args["pattern"][:60])
         else:
             target = ""
-        return f"tool {name} {target[:200]}".rstrip()
+        line = f"tool {name} {target[:200]}".rstrip()
+        seen = (state.get("calls_seen") or {}).get(_call_signature(event), 0)
+        if seen > 1:
+            line += f"  (identical to an earlier call; #{seen})"
+        return line
     if kind == "tool_execution_end":
         name = str(event.get("toolName"))
         result = event.get("result")
         text = _result_text(result)
-        if "AIDO policy:" in text:
-            reason = text[text.index("AIDO policy:"):].splitlines()[0]
-            return f"tool {name} BLOCKED: {reason[:200]}"
+        if is_policy_refusal(event):
+            return f"tool {name} BLOCKED: {text.lstrip().splitlines()[0][:200]}"
         if name == COMMAND_TOOL:
             details = result.get("details") if isinstance(result, dict) else None
             if isinstance(details, dict):
@@ -712,7 +774,8 @@ def describe_event(event: dict, state: dict) -> str | None:
                 if "exitCode" in details:
                     return f"command result: exit {details.get('exitCode')} (observed)"
         if event.get("isError"):
-            return f"tool {name} returned an error"
+            reason = _error_reason(text)
+            return f"tool {name} FAILED: {reason}" if reason else f"tool {name} FAILED (the tool reported no reason)"
         return None
     if kind == "message_end":
         message = event.get("message") or {}

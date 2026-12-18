@@ -188,8 +188,17 @@ def env(tmp_path: Path):
 
 
 def _answers(*values):
+    # An exhausted script is the end of input (as at a closed terminal): the
+    # shared prompt helper treats it as an interruption, never as a decision.
     it = iter(values)
-    return lambda _prompt: next(it)
+
+    def ask(_prompt):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError from None
+
+    return ask
 
 
 def _approved(e, **overrides) -> Path:

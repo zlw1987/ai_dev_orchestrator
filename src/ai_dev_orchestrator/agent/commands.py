@@ -33,6 +33,7 @@ from pathlib import Path
 
 import typer
 
+from ai_dev_orchestrator.agent import interaction as ix
 from ai_dev_orchestrator.agent import planning as pl
 from ai_dev_orchestrator.agent import run_dir as rd
 from ai_dev_orchestrator.agent import projects as pj
@@ -62,7 +63,7 @@ def _refused(exc: Exception) -> None:
 
 def _require_terminal() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        typer.echo("REFUSED [not_a_terminal]: this decision must be typed by a human at a terminal.", err=True)
+        typer.echo("REFUSED [not_a_terminal]: this decision must be made by a human at a terminal.", err=True)
         raise typer.Exit(1)
 
 
@@ -86,10 +87,20 @@ def _choose_project() -> Path:
         raise pj.ProjectError("project_missing", "no configured project; create one with agent-init")
     for i, r in enumerate(rows, 1):
         _echo(f"  {i}. {r['name']}  ({r['workspace']}; {r['implementer']} -> {r['reviewer']})")
-    answer = input("Project number or name: ").strip()
-    if answer.isdigit() and 1 <= int(answer) <= len(rows):
-        return Path(rows[int(answer) - 1]["path"])
-    return pj.project_path(answer)
+    names = {r["name"]: r for r in rows}
+    while True:
+        raw = ix.ask_line(input, "Project number or name: ")
+        if raw is None:
+            raise typer.Exit(3)
+        answer = ix.normalize(raw)
+        if answer.isdigit() and 1 <= int(answer) <= len(rows):
+            return Path(rows[int(answer) - 1]["path"])
+        if answer in names:
+            return Path(names[answer]["path"])
+        if answer.endswith((".yaml", ".yml")):
+            return pj.project_path(raw.strip().strip("'\""))
+        _echo(("Nothing entered." if not answer else f"'{raw.strip()}' is not a listed project.")
+              + f" Type a number 1-{len(rows)} or a project name.")
 
 
 def _is_planning_profile(config_path: Path) -> bool:
@@ -111,12 +122,21 @@ def _task_bytes(task: str | None, task_file: Path | None) -> bytes:
 
 
 def _accept_exit(answer: str) -> None:
-    if answer == "cancelled":
+    if answer in ("cancelled", "review_requested"):
         raise typer.Exit(3)
     if answer == "apply_refused":
         raise typer.Exit(1)
     if answer in ("accept_unverified", "apply_partial"):
         raise typer.Exit(2)
+
+
+def _review_recovery_hint(run: Path) -> str:
+    return (
+        "\nTo get an independent review of this exact verified candidate (nothing is planned or implemented again;\n"
+        "AIDO re-verifies it in a fresh copy, then the reviewer reviews it; you approve the transmission first):\n"
+        f"  ai-dev-orchestrator agent-do --run-dir \"{run}\" --project <project> --transmit-approved-source --real-agent\n"
+        f"  or step by step: agent-review-start --run-dir \"{run}\" --project <project>, then the commands it prints, then agent-accept."
+    )
 
 
 def register_agent_commands(app: typer.Typer) -> None:
@@ -189,6 +209,8 @@ def register_agent_commands(app: typer.Typer) -> None:
             answer = accept_session(run_dir, ask=input, out=_echo)
         except (AgentSessionRefused, rd.RunDirError) as exc:
             _refused(exc)
+        if answer == "review_requested":
+            _echo(_review_recovery_hint(run_dir))
         _echo(f"stage: {rd.derive_stage(run_dir)}")
         _accept_exit(answer)
 
@@ -208,12 +230,20 @@ def register_agent_commands(app: typer.Typer) -> None:
     @app.command("agent-review-start", short_help="Plan a reviewer-only session on a run's verified candidate (offline).")
     def agent_review_start(
         run_dir: Path = typer.Option(..., "--run-dir", exists=True, file_okay=False),
-        review_config: Path = typer.Option(..., "--review-config", exists=True, dir_okay=False, help="Review YAML (reviewer; optional harness/provider)."),
+        review_config: Path = typer.Option(None, "--review-config", exists=True, dir_okay=False, help="Review YAML (reviewer; optional harness/provider)."),
+        project: str = typer.Option(None, "--project", help="Or: use the reviewer role (model, tools, budgets) of this configured project profile."),
     ) -> None:
-        """Offline. The implementer is never invoked; the run's records are never modified."""
+        """Offline. The implementer is never invoked; the run's records are never modified.
+        Pass exactly one of --review-config or --project."""
         try:
-            review = start_review(run_dir, review_config)
-        except (AgentSessionRefused, rd.RunDirError) as exc:
+            if (review_config is None) == (project is None):
+                raise pl.PlanningRefused("usage", "pass exactly one of --review-config or --project")
+            review = (
+                start_review(run_dir, review_config)
+                if review_config is not None
+                else start_review(run_dir, project_path=pj.project_path(project))
+            )
+        except (AgentSessionRefused, rd.RunDirError, pj.ProjectError, pl.PlanningRefused) as exc:
             _refused(exc)
         _echo(f"Reviewer-only session created: {review}")
         _echo(review_status_text(review))
@@ -259,6 +289,7 @@ def register_agent_commands(app: typer.Typer) -> None:
         real_agent: bool = typer.Option(False, "--real-agent", help="Consent to run the real harness and models."),
         no_plan: bool = typer.Option(False, "--no-plan", help="Planning project: skip planning and use the whole project profile as the scope (manual workflow)."),
         pairing: str = typer.Option("primary", "--pairing", help="Planning project: primary (as configured) or reverse (implementer and reviewer models swapped)."),
+        run_dir: Path = typer.Option(None, "--run-dir", exists=True, file_okay=False, help="Continue an existing run at its current stage (session approval or final decision); nothing completed is repeated."),
     ) -> None:
         """On a PLANNING project (agent-init --planning) AIDO first plans the task:
         the read-only planner inspects the repository and proposes the files,
@@ -267,10 +298,14 @@ def register_agent_commands(app: typer.Typer) -> None:
 
         One terminal session over the SAME steps and gates as agent-start,
         agent-approve, agent-run and agent-accept: the plan is shown and needs
-        your typed approval (approve, transmit, plaintext for http) before
-        anything is sent, and nothing reaches your repository unless you type
-        'accept' at the end. Interrupting leaves a normal run directory that
-        agent-status / agent-accept can continue."""
+        your explicit approval (approve, then a separate yes for the source
+        transmission and, for http, for plaintext) before anything is sent, and
+        nothing reaches your repository unless you choose accept at the end
+        (accepting without a valid review needs a second, separate yes). Interrupting leaves a normal run directory that
+        agent-do --run-dir (or agent-status / agent-accept) continues. When the
+        candidate has no valid review, the final decision offers a reviewer-only
+        review of the exact verified candidate (its own approval; the project's
+        reviewer, which must be the run's reviewer)."""
         if not (transmit_approved_source and real_agent):
             typer.echo("REFUSED [consent_flags_missing]: pass both --transmit-approved-source and --real-agent.", err=True)
             raise typer.Exit(1)
@@ -280,33 +315,74 @@ def register_agent_commands(app: typer.Typer) -> None:
         if pairing not in ("primary", "reverse"):
             typer.echo("REFUSED [usage]: --pairing must be primary or reverse.", err=True)
             raise typer.Exit(1)
+        if run_dir is not None and (task is not None or task_file is not None or no_plan or pairing != "primary"):
+            typer.echo("REFUSED [usage]: --run-dir continues an existing run; it takes no task, --no-plan or --pairing.", err=True)
+            raise typer.Exit(1)
         _require_terminal()
         try:
-            config_path = pj.project_path(project) if project else _choose_project()
-            task_bytes = _task_bytes(task, task_file)
-            if _is_planning_profile(config_path) and not no_plan:
-                run = pl.plan_task(config_path, task_bytes, ask=input, out=_echo, pairing=pairing)
-                if run is None:
-                    raise typer.Exit(3)
+            if run_dir is not None:
+                config_path = pj.project_path(project) if project else None
+                run = run_dir
+                stage = rd.derive_stage(run)
+                if stage not in ("awaiting_session_approval", "approved_ready_to_run", "awaiting_acceptance"):
+                    _echo(status_text(run))
+                    raise pl.PlanningRefused(
+                        "wrong_stage",
+                        f"this run is at stage {stage!r}; agent-do --run-dir continues a run awaiting its session approval, "
+                        "approved and ready to run, or awaiting its final decision",
+                    )
             else:
-                if pairing != "primary":
-                    raise pl.PlanningRefused("usage", "--pairing needs a planning project (without --no-plan)")
-                run = start_session_text(config_path, task_bytes)
-                _echo(f"\nAgent session created: {run}\n")
-            answer = approve_session(run, ask=input, out=_echo)
-            if answer != "approve":
-                raise typer.Exit(3 if answer == "cancelled" else 0)
-            result = run_session(run, out=_echo, ask=input)
-            _echo("")
-            if not result["acceptable"]:
-                _echo(status_text(run))
-                raise typer.Exit(2)
-            _echo("The session produced a verified candidate. Final decision:\n")
-            answer = accept_session(run, ask=input, out=_echo)
+                config_path = pj.project_path(project) if project else _choose_project()
+                task_bytes = _task_bytes(task, task_file)
+                if _is_planning_profile(config_path) and not no_plan:
+                    run = pl.plan_task(config_path, task_bytes, ask=input, out=_echo, pairing=pairing)
+                    if run is None:
+                        raise typer.Exit(3)
+                else:
+                    if pairing != "primary":
+                        raise pl.PlanningRefused("usage", "--pairing needs a planning project (without --no-plan)")
+                    run = start_session_text(config_path, task_bytes)
+                    _echo(f"\nAgent session created: {run}\n")
+            if rd.derive_stage(run) == "awaiting_session_approval":
+                answer = approve_session(run, ask=input, out=_echo)
+                if answer != "approve":
+                    if answer == "cancelled":
+                        _echo(f"Continue later with: ai-dev-orchestrator agent-do --run-dir \"{run}\" --transmit-approved-source --real-agent")
+                    raise typer.Exit(3 if answer == "cancelled" else 0)
+            if rd.derive_stage(run) == "approved_ready_to_run":
+                result = run_session(run, out=_echo, ask=input)
+                _echo("")
+                if not result["acceptable"]:
+                    _echo(status_text(run))
+                    raise typer.Exit(2)
+                _echo("The session produced a verified candidate. Final decision:\n")
+            answer = _decide(run, config_path)
             _echo(f"stage: {rd.derive_stage(run)}   (run directory: {run})")
         except (AgentSessionRefused, rd.RunDirError, pj.ProjectError, pl.PlanningRefused) as exc:
             _refused(exc)
         _accept_exit(answer)
+
+    def _decide(run: Path, project_path: Path | None) -> str:
+        """The final decision, with reviewer-only recovery when it is chosen:
+        start (offline) -> its own approval -> AIDO re-verification + review ->
+        the final decision again. The implementer is never invoked again."""
+        while True:
+            answer = accept_session(run, ask=input, out=_echo)
+            if answer != "review_requested":
+                return answer
+            if project_path is None:
+                _echo(_review_recovery_hint(run))
+                return answer
+            review_dir = start_review(run, project_path=project_path, require_run_reviewer=True)
+            _echo(f"\nReviewer-only session created: {review_dir}\n")
+            decision = approve_review(review_dir, ask=input, out=_echo)
+            if decision != "approve":
+                _echo(review_status_text(review_dir))
+                _echo(f"The run keeps awaiting your decision: ai-dev-orchestrator agent-do --run-dir \"{run}\" --project <project> --transmit-approved-source --real-agent")
+                return "cancelled"
+            run_review_session(review_dir, out=_echo)
+            _echo(review_status_text(review_dir))
+            _echo("\nFinal decision:\n")
 
     @app.command("agent-init", short_help="Create a reusable agent project (offline; writes one config file, no credential).")
     def agent_init(
@@ -326,7 +402,7 @@ def register_agent_commands(app: typer.Typer) -> None:
         protected: list[str] = typer.Option([], "--protected", help="With --planning: a path no task may change, not even by expansion (dir/ or exact; repeatable)."),
         max_rounds: int = typer.Option(2, "--max-rounds", help="Total correction budget (0-3)."),
         review_correction: bool = typer.Option(True, "--review-correction/--no-review-correction", help="Let a valid changes_requested review trigger a correction round."),
-        allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Acknowledge a plaintext http endpoint (still typed again at every approval)."),
+        allow_insecure_http: bool = typer.Option(False, "--allow-insecure-http", help="Acknowledge a plaintext http endpoint (still confirmed again at every approval)."),
         node: Path = typer.Option(None, "--node", help="node.exe (default: the one on PATH)."),
         pi_cli_js: Path = typer.Option(None, "--pi-cli-js", help="Pi's cli.js (default: the npm global install)."),
         runs_root: Path = typer.Option(None, "--runs-root", help="Where run directories go (default: %LOCALAPPDATA%\\AIDO\\agent-runs\\<name>)."),

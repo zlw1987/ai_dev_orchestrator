@@ -27,6 +27,7 @@
 | Amended | 2026-10-15 — §9 DEC-SUP-LIVE: authorizes the two live supervised-implementer commands (ALPHA-P1B), implemented and tested offline only. No live request is authorized by this amendment; the first one needs a separate AUTH-PILOT decision |
 | Amended | 2026-11-10 — §10 ALPHA-2B: PO-1/PO-2/PO-3, one human-initiated correction round (ALPHA-2B-T1), implemented and tested offline only. No live correction round is authorized |
 | Amended | 2026-11-18 — §12 P0-RECOVERY-T2: the supervised implementer's reply may use one of exactly two envelopes, the default `json_content_text` or the opt-in `delimited_file`; PO-2's byte-identity applies to the default. Prospective, implemented and tested offline only. No live request is authorized |
+| Amended | 2026-12-17 — §21 PO-AMEND-UX1 and GA-1: agent-workflow decisions by numbered menu or yes/no (legacy words kept as aliases; separate confirmations for transmission, plaintext and acceptance without review; invalid input asked again), and the guard's command descriptions state `min_args` (guard v5, wording only). Prospective; no live call authorized
 
 ## 1. Closure discipline
 
@@ -780,3 +781,57 @@ for AIDO's verification other than validated targets of the `verify_with`
 profile; more than 3 planner rounds or 2 attempts per round; a second or
 fallback model; automatic acceptance; Git add, commit, push, branch or PR; an
 agent or planner session against a real AMAX or production repository.
+
+## 21. PO-AMEND-UX1 and GA-1 (PROPOSED, 2026-12-17; APPROVED by the PO 2026-12-17) — operator prompts and command descriptions
+
+> **Approval record (2026-12-17).** The Product Owner approved, in writing in
+> the P1-DAILY-RELIABILITY session:
+> 1. **PO-AMEND-UX1** — "the minimal policy amendments necessary to replace
+>    mandatory typed confirmation phrases with clear Y/N prompts and numbered
+>    menus".
+>    - Preserve the authorization semantics, the explicit risk disclosures, the
+>      evidence bindings, the scope boundaries and the independent approval
+>      requirements.
+>    - Source transmission and plaintext transport stay explicitly authorized.
+>    - Acceptance without an independent review needs a separate, deliberate
+>      confirmation.
+>    - Invalid input re-prompts without recording approval or denial, changing
+>      session state or discarding completed work. Authorization is never
+>      inferred from ambiguous input.
+>    - Explicit supported choices are preferred over typo correction.
+>    - The legacy phrases stay as aliases.
+> 2. **GA-1** — "the minimal protected-file changes necessary to correct the
+>    misleading command descriptions in `pi_guard.js`". This includes the
+>    regression tests, guard fingerprints and release pins. It changes no guard
+>    execution semantics, command permissions, path enforcement or workspace
+>    confinement.
+>
+> Commit, push and promotion of this implementation are **not** part of this
+> approval and need their own PO decision. No live call is authorized by this
+> amendment.
+
+> **Prospective amendment.** §1–§20 keep their text and their approval
+> records. Where a row of §18–§20 says a decision is *typed* as a word, it now
+> reads as amended below. Released run records are not rewritten, and their
+> `typed` fields keep their meaning. CLAUDE.md is not edited. The ALPHA-2A task
+> coordinator's `task-approve` (§11, D-2′) is **not** in scope: its words and
+> its hand-typed H2 endpoint are unchanged.
+
+| # | Amends | Its purpose (unchanged) | Amendment |
+|---|---|---|---|
+| UX1-1 | AG-7, AG-14, AG-15, AG-16, AG-17 (the decision is typed as a word) | No decision without a deliberate human answer | In the agent workflow, a decision with several possible actions is a **numbered menu**, each entry shown with its meaning. It is answered by the number or by the entry's word. The legacy words (`approve`, `reject`, `grant`, `plan`, `allow`, `expand`, `deny`, `accept`, `accept-without-review`) remain aliases. A **binary confirmation** is a yes/no question answered with `y`/`yes` or `n`/`no`; its legacy word (`transmit`, `plaintext`, …) remains an alias for yes. Input is normalized only by removing surrounding whitespace and surrounding quote characters and by ignoring case. There is no abbreviation, prefix or typo matching |
+| UX1-2 | AG-7, AG-14, AG-15 (separate transmission and plaintext decisions) | No source disclosure without an explicit, informed decision | Unchanged in substance. The decision, the **source transmission** (naming the model and host) and, for http, the **plaintext transport** (stating that the endpoint is not TLS-encrypted) remain three separate questions, each needing its own explicit yes. A `no` at any of them records nothing and sends nothing |
+| UX1-3 | AG-14 (`accept-without-review` typed in full) | Accepting unreviewed work is a deliberate exception | Choosing to accept a candidate that has **no valid independent review** is followed by a **separate** yes/no confirmation stating that no reviewer has checked the change. `no` returns to the decision with nothing recorded. The decision record notes how both answers were given (`answer`, `without_review_confirmed`). A reviewed candidate is accepted by its menu choice alone |
+| UX1-4 | AG-17 ("anything else is a recorded deny") | Out-of-scope needs are decided, never silently granted | Unrecognized or empty input is asked again and records **neither** an allow **nor** a deny. Only the chosen `allow`/`expand`, the chosen `deny`, or an interrupt (Ctrl-C, end of input) ends the prompt. An interrupt is recorded as a deny (`answer: "interrupted"`): the scope is unchanged and the run continues, so completed work is kept |
+| UX1-5 | All of the above (input handling) | Empty or ambiguous input is never a decision | Empty, unrecognized or ambiguous input gets a short message and the same question; nothing is recorded and no state changes. An interrupt records nothing, except UX1-4. After 10 unrecognized answers in a row, a prompt other than UX1-4 stops with nothing recorded. Rejection (recorded), cancellation (nothing recorded), interruption and the stop are reported distinctly. An interrupted or cancelled run stays at its stage and continues with `agent-do --run-dir` |
+| GA-1 | AG-18 (`min_args`, guard v4) | The agent must not be told a mandatory target is optional | The guard's `aido_run_command` description states, for a profile with `min_args > 0`, `requires at least N and up to M args …; at least N must be a target, not a flag; running it without one is refused`. This is the same wording AIDO uses in the system prompt, the session plan and `agent-check`. Its refusal texts say "target argument(s)", not "test target argument(s)". The guard becomes `aido-pi-guard.v5`. What it allows or refuses is exactly v4's. The guard digest changes, so a session staged but not run under v4 is refused as `harness_changed` |
+
+**Not claimed:** that a menu number or `y` proves more about who answered than
+a typed word did (A-19); that the account name identifies a person; that the
+guard is a sandbox.
+
+**Still not authorized:** everything in §17–§20's lists; a default answer for
+any decision; an approval inferred from empty, abbreviated or misspelled input;
+a combined confirmation that authorizes transmission and plaintext transport
+in one answer; acceptance without a review on a single answer; any change to
+what the guard allows or refuses.

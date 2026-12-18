@@ -49,9 +49,11 @@ from ai_dev_orchestrator.agent.candidate import (
     load_candidate,
 )
 from ai_dev_orchestrator.agent.config import (
+    REVIEW_CONFIG_SCHEMA,
     AgentConfigError,
     effective_review_config,
-    load_review_config,
+    load_agent_config,
+    parse_review_config,
 )
 from ai_dev_orchestrator.agent.locks import AgentLockBusy, operation_lock
 from ai_dev_orchestrator.agent.session import (
@@ -125,21 +127,23 @@ def run_stage_now(run_dir: Path, plan: dict) -> dict:
     return now
 
 
-def _effective(run_dir: Path, review_cfg_bytes: bytes, review_cfg_path: Path):
-    """The run's frozen config with the review's reviewer/harness/provider."""
+def _run_config(run_dir: Path):
     from ai_dev_orchestrator.agent.candidate import read_frozen_inputs
 
     try:
         inputs = read_frozen_inputs(run_dir)
     except CandidateIntegrityError as exc:
         raise _from(exc) from None
-    run_config = load_config_bytes(inputs.config_bytes, run_dir / rd.CONFIG_FILE)
+    return load_config_bytes(inputs.config_bytes, run_dir / rd.CONFIG_FILE)
+
+
+def _effective(run_dir: Path, review_cfg_bytes: bytes, review_cfg_path: Path | None = None):
+    """The run's frozen config with the review's reviewer/harness/provider."""
+    run_config = _run_config(run_dir)
     try:
-        review_cfg, raw = load_review_config(review_cfg_path)
+        review_cfg = parse_review_config(review_cfg_bytes, review_cfg_path or "(review config)")
     except AgentConfigError as exc:
         raise _refuse("review_config_invalid", str(exc)) from None
-    if raw != review_cfg_bytes:
-        raise _refuse("review_config_changed", "the review config changed while it was read")
     try:
         config = effective_review_config(run_config, review_cfg)
     except AgentConfigError as exc:
@@ -147,7 +151,32 @@ def _effective(run_dir: Path, review_cfg_bytes: bytes, review_cfg_path: Path):
     return config, review_cfg
 
 
-def build_review_plan(run_dir: Path, review_id: str, review_cfg_bytes: bytes, review_cfg_path: Path) -> dict:
+def review_config_from_project(profile_path: Path) -> tuple[bytes, dict]:
+    """P1-DAILY-RELIABILITY: a review config holding exactly the reviewer role
+    (model, metadata, tools and per-attempt budgets) of a registered project
+    profile, so the operator need not write YAML. Harness and provider are taken
+    from the reviewed run, as for any review config without them. Returns the
+    bytes (frozen into the review directory like a file) and their source."""
+    import yaml
+
+    try:
+        profile, raw = load_agent_config(profile_path)
+    except AgentConfigError as exc:
+        raise _refuse("review_config_invalid", f"project profile: {exc}") from None
+    source = {"kind": "project_profile", "profile_path": str(profile_path), "profile_sha256": sha256_bytes(raw)}
+    body = yaml.safe_dump(
+        {"schema": REVIEW_CONFIG_SCHEMA, "reviewer": profile.reviewer.model_dump(mode="json")}, sort_keys=False
+    )
+    header = (
+        "# AIDO-derived review config (P1-DAILY-RELIABILITY): the reviewer role of project profile\n"
+        f"# {profile_path} (sha256 {source['profile_sha256']}). Harness and provider: from the reviewed run.\n"
+    )
+    return (header + body).encode("utf-8"), source
+
+
+def build_review_plan(
+    run_dir: Path, review_id: str, review_cfg_bytes: bytes, review_cfg_path: Path | None, source: dict | None = None
+) -> dict:
     stage = rd.derive_stage(run_dir)
     if stage not in ("awaiting_acceptance", *DECIDED_STAGES):
         raise _refuse("candidate_not_verified", f"the run is at stage {stage!r}; only a verified candidate can be reviewed")
@@ -187,6 +216,8 @@ def build_review_plan(run_dir: Path, review_id: str, review_cfg_bytes: bytes, re
             "prior_reviews_sent_to_reviewer": False,
         },
         "review_config_sha256": sha256_bytes(review_cfg_bytes),
+        "review_config_source": source or {"kind": "file"},
+        "run_reviewer_model": _run_config(run_dir).reviewer.model,
         "inherited_from_run_config": {"harness": review_cfg.harness is None, "provider": review_cfg.provider is None},
         "harness": identity.to_json(),
         "provider": {"kind": config.provider.kind, "endpoint": _endpoint_json(config)},
@@ -225,15 +256,38 @@ def build_review_plan(run_dir: Path, review_id: str, review_cfg_bytes: bytes, re
     }
 
 
-def start_review(run_dir: Path, review_config_path: Path) -> Path:
-    try:
-        raw = review_config_path.read_bytes()
-    except OSError:
-        raise _refuse("review_config_invalid", "the review config is not readable") from None
+def start_review(
+    run_dir: Path,
+    review_config_path: Path | None = None,
+    *,
+    project_path: Path | None = None,
+    require_run_reviewer: bool = False,
+) -> Path:
+    """Exactly one of ``review_config_path`` (a review YAML) or
+    ``project_path`` (the reviewer role of a project profile). With
+    ``require_run_reviewer`` the reviewer model must be the run's own configured
+    reviewer: no other model is substituted silently (agent-do's recovery)."""
+    if (review_config_path is None) == (project_path is None):
+        raise _refuse("usage", "pass exactly one of a review config or a project")
+    source = None
+    if project_path is not None:
+        raw, source = review_config_from_project(project_path)
+    else:
+        try:
+            raw = review_config_path.read_bytes()
+        except OSError:
+            raise _refuse("review_config_invalid", "the review config is not readable") from None
     review_id = rd.new_run_id()
     try:
         with operation_lock("run", run_dir, operation="agent-review-start", run_dir=run_dir):
-            plan = build_review_plan(run_dir, review_id, raw, review_config_path)
+            plan = build_review_plan(run_dir, review_id, raw, review_config_path, source)
+            if require_run_reviewer and plan["reviewer"]["model"] != plan["run_reviewer_model"]:
+                raise _refuse(
+                    "reviewer_differs_from_run",
+                    f"the project's reviewer is {plan['reviewer']['model']} but this run's reviewer is "
+                    f"{plan['run_reviewer_model']}; AIDO does not substitute a model here. Start the review "
+                    "explicitly with agent-review-start --review-config <file> if you want another reviewer",
+                )
             review_dir = run_dir / rd.REVIEWS_DIR / review_id
             review_dir.mkdir(parents=True)
             rd.write_once(review_dir / rd.REVIEW_CONFIG_FILE, raw)
@@ -271,6 +325,7 @@ def render_review_plan(plan: dict) -> str:
         + (f", {ctx['original_review']['verdict']}" if ctx["original_review"].get("verdict") else "")
         + " — NOT sent to the new reviewer",
         f"  run stage: {plan['run_stage_at_review_start']}. {plan['advisory_note']}",
+        *_source_lines(plan),
         *(f"  NOTE: {w}" for w in plan["warnings"]),
         "",
         "RE-VERIFICATION: " + " ".join(plan["verification"]["argv"]) + f"  (timeout {plan['verification']['timeout_seconds']} s)",
@@ -287,6 +342,17 @@ def render_review_plan(plan: dict) -> str:
         "GIT / REPOSITORY: no Git write and no write to your repository; the run's records are not modified.",
     ]
     return "\n".join(lines)
+
+
+def _source_lines(plan: dict) -> list[str]:
+    lines = []
+    src = plan.get("review_config_source") or {}
+    if src.get("kind") == "project_profile":
+        lines.append(f"  review config: the reviewer role of project profile {src['profile_path']} (sha256 {src['profile_sha256'][:12]})")
+    run_model = plan.get("run_reviewer_model")
+    if run_model and run_model != plan["reviewer"]["model"]:
+        lines.append(f"  NOTE: this reviewer ({plan['reviewer']['model']}) is NOT the run's configured reviewer ({run_model})")
+    return lines
 
 
 def _read_review_plan(review_dir: Path) -> tuple[bytes, dict]:

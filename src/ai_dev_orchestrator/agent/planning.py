@@ -48,6 +48,7 @@ from typing import Callable
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from ai_dev_orchestrator.agent import interaction as ix
 from ai_dev_orchestrator.agent import pi_harness as ph
 from ai_dev_orchestrator.agent import prompts as pr
 from ai_dev_orchestrator.agent import run_dir as rd
@@ -141,24 +142,33 @@ def _nonblank(value: str) -> str:
     return _clean(value)
 
 
+# P1-DAILY-RELIABILITY: one narrative entry (a file's or target's reason, an
+# acceptance criterion, an approach step, an uncertainty, a question). 600 was
+# rejecting a complete, otherwise valid plan from the first real aido-self
+# session; the bound stays (with the entry-count bounds) so a plan stays
+# reviewable at the terminal. Paths, targets and command ids keep their own
+# strict limits and validation.
+PLAN_TEXT_MAX = pr.PLAN_ENTRY_MAX_CHARS
+
+
 class PlannedFile(_Strict):
     path: str = Field(min_length=1, max_length=300)
-    reason: str = Field(min_length=1, max_length=600)
+    reason: str = Field(min_length=1, max_length=PLAN_TEXT_MAX)
 
     _v = field_validator("path", "reason")(lambda cls, v: _nonblank(v))
 
 
 class PlannedTarget(_Strict):
     target: str = Field(min_length=1, max_length=300)
-    reason: str = Field(min_length=1, max_length=600)
+    reason: str = Field(min_length=1, max_length=PLAN_TEXT_MAX)
 
     _v = field_validator("target", "reason")(lambda cls, v: _nonblank(v))
 
 
 def _texts(values: list[str]) -> list[str]:
     for v in values:
-        if not v.strip() or len(v) > 600:
-            raise ValueError("entries must be non-blank strings of at most 600 characters")
+        if not v.strip() or len(v) > PLAN_TEXT_MAX:
+            raise ValueError(f"entries must be non-blank strings of at most {PLAN_TEXT_MAX} characters")
         _clean(v)
     return values
 
@@ -533,21 +543,33 @@ def check_consent(profile_path: Path, profile: AgentSessionConfig, raw: bytes, *
 
 
 def _typed_consent(*, ask: Ask, out: Out, word: str, what: str, profile: AgentSessionConfig) -> dict | None:
-    answer = ask(f"\nType '{word}' to {what}, anything else to cancel: ").strip()
-    if answer != word:
-        out("Cancelled. Nothing was recorded.")
-        return None
-    fields: dict = {"typed": word}
+    """Three separate yes/no confirmations (PO-AMEND-UX1): the decision itself
+    (legacy word ``word``: 'grant' or 'plan'), the source transmission
+    ('transmit') and, for http, the plaintext transport ('plaintext'). None
+    when cancelled, interrupted or stopped: nothing is recorded then."""
     e = profile.provider.endpoint
-    if ask(f"Type 'transmit' to confirm sending repository source to {profile.planner.model} at {e.host}: ").strip() != "transmit":
-        out("Cancelled. Nothing was recorded.")
-        return None
-    fields["transmission_confirmed"] = True
+    steps = [
+        (f"\nDECISION: {what}?", word, f"yes, {what}"),
+        (f"\nSOURCE TRANSMISSION: repository source will be sent to {profile.planner.model} at {e.host}.", "transmit",
+         f"yes, send repository source to {profile.planner.model} at {e.host}"),
+    ]
     if e.scheme != "https":
-        if ask("This endpoint is NOT TLS-ENCRYPTED. Type 'plaintext' to accept that: ").strip() != "plaintext":
-            out("Cancelled. Nothing was recorded.")
+        steps.append((
+            f"\nPLAINTEXT TRANSPORT: {e.host} is http, NOT TLS-ENCRYPTED; the source is sent unencrypted.",
+            "plaintext", "yes, accept sending it over plaintext http",
+        ))
+    fields: dict = {}
+    for question, yes_word, label in steps:
+        answer = ix.yes_no(ask, out, question=question, yes_word=yes_word, yes_label=label)
+        if answer.key != yes_word:
+            out("Interrupted. Nothing was recorded." if answer.key == ix.INTERRUPTED else "Cancelled. Nothing was recorded.")
             return None
-        fields["plaintext_acknowledged"] = True
+        if yes_word == word:
+            fields["typed"] = word
+        elif yes_word == "transmit":
+            fields["transmission_confirmed"] = True
+        else:
+            fields["plaintext_acknowledged"] = True
     return fields
 
 
@@ -881,7 +903,8 @@ def run_planner(ps: PlanningSession, *, out: Out, environ: dict | None = None, f
             session_file = outcome.session_file
             entry = {"attempt": attempt, "label": label, "harness_outcome": outcome.outcome, "detail": outcome.detail,
                      "turns": outcome.turns, "tool_executions": outcome.tool_executions,
-                     "blocked_tool_calls": outcome.blocked_tool_calls, "duration_seconds": outcome.duration_seconds,
+                     "blocked_tool_calls": outcome.blocked_tool_calls, "failed_tool_calls": outcome.failed_tool_calls,
+                     "repeated_tool_calls": outcome.repeated_tool_calls, "duration_seconds": outcome.duration_seconds,
                      "usage_input_tokens": outcome.usage_input_tokens, "usage_output_tokens": outcome.usage_output_tokens,
                      "reply_sha256": sha256_bytes(outcome.final_text.encode("utf-8"))}
             errors = []
@@ -893,7 +916,7 @@ def run_planner(ps: PlanningSession, *, out: Out, environ: dict | None = None, f
                     entry["classification"] = f"rejected_{exc.kind}"
                 else:
                     scope = assess_plan(plan, ps.facts, ps.profile, round_number=n)
-                    errors = scope.errors(ps.profile)
+                    errors = scope.errors(ps.profile) + task_text_size_errors(ps, scope)
                     entry["classification"] = "invalid_plan" if errors else "valid_plan"
                     if errors:
                         plan, scope = None, None
@@ -1162,7 +1185,7 @@ def derive_task_config(ps: PlanningSession, scope: Scope, scope_sha: str) -> dic
             "args": [*p.args, *argv[1 + len(p.args):]],
             "timeout_seconds": p.timeout_seconds,
             "max_output_bytes": p.max_output_bytes,
-            "description": "AIDO's verification for this task: the planned test targets (no arguments)",
+            "description": "AIDO's verification for this task: the planned test targets (no arguments; AIDO runs it itself after you finish)",
         }
         data["verification"] = {"command": verify_id}
     else:
@@ -1193,6 +1216,19 @@ def derive_task_config(ps: PlanningSession, scope: Scope, scope_sha: str) -> dic
         "protected_paths": list(profile.planning.protected_paths),
     }
     return data
+
+
+def task_text_size_errors(ps: PlanningSession, scope: Scope) -> list[str]:
+    """The approved plan becomes part of the session's task text, which has a
+    fixed size bound; a plan that cannot fit is rejected here (so the bounded
+    repair can shorten it) rather than refused after the human approved it."""
+    from ai_dev_orchestrator.agent.session import MAX_TASK_BYTES
+
+    size = len(render_task_text(ps, scope, "0" * 64).encode("utf-8"))
+    if size <= MAX_TASK_BYTES:
+        return []
+    return [f"the plan is too long: the request plus the plan would be {size} bytes of task text "
+            f"(at most {MAX_TASK_BYTES}); keep every entry concise"]
 
 
 def render_task_text(ps: PlanningSession, scope: Scope, scope_sha: str) -> str:
@@ -1290,22 +1326,11 @@ def cancel(ps: PlanningSession, reason: str) -> None:
     shutil.rmtree(ps.facts.root, ignore_errors=True)
 
 
-def _eof_cancels(ask: Ask) -> Ask:
-    def wrapped(prompt: str) -> str:
-        try:
-            return ask(prompt)
-        except (EOFError, KeyboardInterrupt):
-            return "cancel"
-
-    return wrapped
-
-
 def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, environ: dict | None = None,
               pairing: str = "primary") -> Path | None:
     """The whole interactive planning step of the daily workflow. Returns the
     session run directory (awaiting the session approval) or None when the
     human cancelled or planning produced no usable plan."""
-    ask = _eof_cancels(ask)
     ps = start_planning(profile_path, request_bytes, out=out, ask=ask, environ=environ)
     if ps is None:
         return None
@@ -1321,10 +1346,10 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
             out("\nPLANNING PRODUCED NO USABLE PLAN (round {}: {}).".format(record["round"], record["status"]))
             for e in record["errors"][:15]:
                 out(f"  - {e}")
-            answer = ask("\nType 'replan <feedback>' to try again, anything else to stop: ").strip()
-            if not answer.startswith("replan"):
+            answer = _replan_or_stop(ask, out)
+            if answer is None:
                 cancel(ps, "no usable plan")
-                out("Stopped. Nothing was implemented.")
+                out(f"Stopped. Nothing was implemented. The planning records stay in {ps.dir}.")
                 return None
             record = _replan(ps, answer, record, out=out, environ=environ)
             continue
@@ -1332,8 +1357,17 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
         problems = scope.errors(ps.profile) + [f"{i.id} {i.value} needs your decision (expand or remove)" for i in scope.pending()]
         if problems:
             out("\nBefore you can continue: " + "; ".join(problems))
-        answer = ask("\nType 'ok' to continue, 'help' for plan commands, or 'cancel': ").strip()
-        word = answer.split(" ", 1)[0]
+        raw = ix.ask_line(ask, "\nNext: ok (continue to the session authorization), help (plan commands), cancel, or a plan command: ")
+        if raw is None:
+            cancel(ps, "interrupted")
+            out(f"Interrupted. Nothing was implemented. The planning records stay in {ps.dir}.")
+            return None
+        head, _, tail = raw.strip().partition(" ")
+        word = ix.normalize(head)
+        answer = (word + (" " + tail.strip() if tail.strip() else "")) if word else ""
+        if not answer:
+            out("Nothing entered. Type ok, help, cancel or a plan command (help lists them).")
+            continue
         if word == "ok":
             if problems:
                 scope.edit_log.append({"typed": "ok", "result": "refused: decisions pending", "at": rd.iso(rd.utc_now())})
@@ -1361,6 +1395,22 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
         message = apply_edit(ps, scope, answer)
         scope.edit_log.append({"typed": answer[:600], "result": message[:300], "at": rd.iso(rd.utc_now())})
         out(message)
+
+
+def _replan_or_stop(ask: Ask, out: Out) -> str | None:
+    """'replan [feedback]' -> that line; 'stop' or an interruption -> None.
+    Anything else is asked again."""
+    while True:
+        raw = ix.ask_line(ask, "\nType 'replan <feedback>' (or just replan) to try again, or 'stop': ")
+        if raw is None:
+            return None
+        head, _, tail = raw.strip().partition(" ")
+        word = ix.normalize(head)
+        if word == "replan":
+            return "replan" + (" " + tail.strip() if tail.strip() else "")
+        if word in ("stop", "cancel", "n", "no"):
+            return None
+        out(("Nothing entered." if not raw.strip() else f"'{raw.strip()}' is not a choice.") + " Type replan <feedback> or stop.")
 
 
 def _scope_from_record(record: dict) -> Scope:

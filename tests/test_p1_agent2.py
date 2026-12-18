@@ -184,8 +184,17 @@ def env(tmp_path: Path):
 
 
 def _answers(*values):
+    # An exhausted script is the end of input (as at a closed terminal): the
+    # shared prompt helper treats it as an interruption, never as a decision.
     it = iter(values)
-    return lambda _prompt: next(it)
+
+    def ask(_prompt):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError from None
+
+    return ask
 
 
 def _approved_run(e, **overrides) -> Path:
@@ -229,8 +238,11 @@ def test_r1_approve_refuses_a_task_changed_after_start(env):
 def test_r1_task_changed_during_the_approval_prompt_records_nothing(env):
     run = start_session(env.write_config(), env.task)
 
-    def ask(prompt):
-        if prompt.strip().startswith("Type 'transmit'"):
+    calls = []
+
+    def ask(prompt):  # 1st answer approves, the 2nd (transmit) is typed while the task is swapped
+        calls.append(prompt)
+        if len(calls) == 2:
             (run / rd.TASK_FILE).write_text("# Swapped while the human was typing\n", encoding="utf-8")
             return "transmit"
         return "approve"
@@ -367,7 +379,7 @@ def test_r2_reviewer_activity_that_changes_the_candidate_invalidates_the_review(
     assert result["review"]["candidate_consistent_after_review"] is False
     # the candidate snapshot is unaffected; acceptance sees NO valid review
     assert accept_session(run, ask=_answers("accept"), out=lambda s: None) == "cancelled"
-    assert accept_session(run, ask=_answers("accept-without-review"), out=lambda s: None) == "accept"
+    assert accept_session(run, ask=_answers("accept-without-review", "y"), out=lambda s: None) == "accept"
     assert (env.repo / "calc" / "ops.py").read_text(encoding="utf-8") == OPS_DONE
 
 
@@ -632,8 +644,11 @@ def test_f3_review_plan_changed_during_the_prompt_records_nothing(env):
     run = _verified_run(env)
     review = start_review(run, env.write_review_config())
 
-    def ask(prompt):
-        if prompt.strip().startswith("Type 'transmit'"):
+    calls = []
+
+    def ask(prompt):  # 1st answer approves, the 2nd (transmit) is typed while the plan changes
+        calls.append(prompt)
+        if len(calls) == 2:
             plan = review / rd.REVIEW_PLAN_FILE
             plan.write_bytes(plan.read_bytes() + b" ")
             return "transmit"
@@ -738,7 +753,7 @@ def test_closure_a_reviewer_that_creates_a_file_invalidates_the_review(env):
     assert review["copy_check_after_review"]["new_untracked_files"] == ["generated.py"]
     # acceptance sees NO valid review, and the generated file is never applied
     assert accept_session(run, ask=_answers("accept"), out=lambda s: None) == "cancelled"
-    assert accept_session(run, ask=_answers("accept-without-review"), out=lambda s: None) == "accept"
+    assert accept_session(run, ask=_answers("accept-without-review", "y"), out=lambda s: None) == "accept"
     assert not (env.repo / "generated.py").exists()
 
 

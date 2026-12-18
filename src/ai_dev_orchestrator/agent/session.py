@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from ai_dev_orchestrator.agent import interaction as ix
 from ai_dev_orchestrator.agent import pi_harness as ph
 from ai_dev_orchestrator.agent import prompts as pr
 from ai_dev_orchestrator.agent import run_dir as rd
@@ -158,14 +159,46 @@ def command_parameters_text(p) -> str | None:
         "pytest node ids (path[::Class][::test]) under " if s.kind == "pytest_node" else "dotted module/test ids under "
     ) + ", ".join(s.prefixes)
     flags = f"; flags {' '.join(s.allowed_flags)}" if s.allowed_flags else ""
+    if s.min_args > 0:
+        # P1-DAILY-RELIABILITY: the guard (v4 and later) refuses a run with fewer than
+        # min_args non-flag arguments, so the count is stated wherever the
+        # arguments are described. "Target" covers every parameter kind (a
+        # pytest path/node id or a dotted module id), not only tests.
+        return f"at least {s.min_args} and up to {s.max_args} args: {what}{flags}"
     return f"up to {s.max_args} args: {what}{flags}"
+
+
+def command_requirement_text(p) -> str | None:
+    """For a profile with ``min_args > 0``: what a run must include."""
+    s = p.parameters
+    if s is None or s.min_args <= 0:
+        return None
+    return f"at least {s.min_args} must be a target, not a flag; running it without one is refused"
+
+
+def tool_counts_text(outcome: dict) -> str:
+    """Blocked = the guard's refusals (from its audit); failed = other tool
+    errors Pi reported (absent in records written before P1-DAILY-RELIABILITY);
+    repeated = calls identical to an earlier one."""
+    text = f"blocked {outcome.get('blocked_tool_calls', 0)}"
+    if "failed_tool_calls" in outcome:
+        text += f", failed {outcome['failed_tool_calls']}"
+    if outcome.get("repeated_tool_calls"):
+        text += f", repeated {outcome['repeated_tool_calls']}"
+    return text
 
 
 def command_descriptions(config: AgentSessionConfig) -> dict[str, str]:
     out = {}
     for cid, p in config.commands.items():
         params = command_parameters_text(p)
-        out[cid] = p.description + (f" (optional {params}; no args = the full command)" if params else "")
+        required = command_requirement_text(p)
+        if params is None:
+            out[cid] = p.description
+        elif required is not None:
+            out[cid] = p.description + f" (requires {params}; {required})"
+        else:
+            out[cid] = p.description + f" (optional {params}; no args = the full command)"
     return out
 
 
@@ -290,7 +323,7 @@ def _planning_plan_entry(config: AgentSessionConfig, obs) -> dict:
                 "protected_paths": list(ts.protected_paths),
                 "rule": (
                     "a write the guard blocks outside the task scope is shown to the human after the implementer's "
-                    "turn; only a typed human decision adds those exact files (never a protected path), and the "
+                    "turn; only an explicit human decision adds those exact files (never a protected path), and the "
                     "implementer is then resumed in the same session"
                 ),
             }
@@ -401,7 +434,7 @@ def _render_planning(plan: dict) -> list[str]:
     if exp:
         lines.append(
             f"  If the implementer needs a file outside this scope, AIDO asks you during the run (at most "
-            f"{exp['max_decisions']} decisions); nothing is widened without your typed decision."
+            f"{exp['max_decisions']} decisions); nothing is widened without your explicit decision."
         )
     else:
         lines.append("  Scope expansion during the run: disabled (a write outside the scope stays blocked).")
@@ -434,7 +467,16 @@ def render_plan(plan: dict, task_text: str) -> str:
         *(
             f"  - {cid}: {' '.join(c['argv'])}  (timeout {c['timeout_seconds']} s)"
             + ("   <- AIDO verification" if cid == plan["authority"]["verification_command"] else "")
-            + (f"\n      the agent may append {c['parameters_text']}" if c.get("parameters_text") else "")
+            + (
+                (
+                    f"\n      the agent must append {c['parameters_text']}; at least "
+                    f"{c['parameters']['min_args']} must be a target (a run without one is refused)"
+                    if (c.get("parameters") or {}).get("min_args")
+                    else f"\n      the agent may append {c['parameters_text']}"
+                )
+                if c.get("parameters_text")
+                else ""
+            )
             for cid, c in plan["authority"]["commands"].items()
         ),
         "  " + plan["authority"]["verification_location"] + ".",
@@ -507,24 +549,49 @@ def account() -> str:
 
 
 def interactive_consent(*, ask: Ask, out: Out, what: str, models: str, host: str, tls: bool) -> dict | None:
-    """approve/reject, then 'transmit' and (for http) 'plaintext'. Returns the
-    record fields, or None when cancelled (nothing is recorded then)."""
-    answer = ask(f"\nType 'approve' to authorize {what}, 'reject' to decline, anything else to cancel: ").strip()
-    if answer not in ("approve", "reject"):
-        out("Cancelled. Nothing was recorded.")
+    """approve/reject, then 'transmit' and (for http) 'plaintext', through the
+    shared prompt helper. Returns the record fields, or None when cancelled or
+    interrupted (nothing is recorded then)."""
+    first = ix.choose(
+        ask, out,
+        question=f"\nDECISION: authorize {what}?",
+        choices=[
+            ix.Choice("approve", "authorize it (separate confirmations of the transmission follow)"),
+            ix.Choice("reject", "decline; recorded, the session ends"),
+            ix.Choice("cancel", "decide later; nothing is recorded"),
+        ],
+    )
+    if first.key not in ("approve", "reject"):
+        out(_not_recorded(first))
         return None
-    fields: dict = {"decision": answer}
-    if answer == "approve":
-        if ask(f"Type 'transmit' to confirm sending repository source to {models} at {host}: ").strip() != "transmit":
-            out("Cancelled. Nothing was recorded.")
+    fields: dict = {"decision": first.key}
+    if first.key == "approve":
+        sent = ix.yes_no(
+            ask, out, question=f"\nSOURCE TRANSMISSION: repository source will be sent to {models} at {host}.",
+            yes_word="transmit", yes_label=f"yes, send repository source to {models} at {host}",
+        )
+        if sent.key != "transmit":
+            out(_not_recorded(sent))
             return None
         fields["transmission_confirmed"] = True
         if not tls:
-            if ask("This endpoint is NOT TLS-ENCRYPTED. Type 'plaintext' to accept that: ").strip() != "plaintext":
-                out("Cancelled. Nothing was recorded.")
+            plain = ix.yes_no(
+                ask, out, question=f"\nPLAINTEXT TRANSPORT: {host} is http, NOT TLS-ENCRYPTED; the source is sent unencrypted.",
+                yes_word="plaintext", yes_label="yes, accept sending it over plaintext http",
+            )
+            if plain.key != "plaintext":
+                out(_not_recorded(plain))
                 return None
             fields["plaintext_acknowledged"] = True
     return fields
+
+
+def _not_recorded(answer: "ix.Answer") -> str:
+    if answer.key == ix.INTERRUPTED:
+        return "Interrupted. Nothing was recorded; everything completed so far is kept."
+    if answer.key == ix.TOO_MANY_INVALID:
+        return "Stopped. Nothing was recorded."
+    return "Cancelled. Nothing was recorded."
 
 
 def approve_session(run_dir: Path, *, ask: Ask, out: Out, environ: dict | None = None) -> str:
@@ -776,7 +843,7 @@ def run_harness(
     rd.write_once(ev / "final-message.txt", outcome.final_text.encode("utf-8"))
     ctx.out(
         f"[{label}] {outcome.outcome}: {outcome.detail}; turns {outcome.turns}, tools "
-        f"{sum(outcome.tool_executions.values())} (blocked {outcome.blocked_tool_calls}), "
+        f"{sum(outcome.tool_executions.values())} ({tool_counts_text(outcome.to_json())}), "
         f"commands {outcome.command_runs}, {outcome.duration_seconds:.0f} s, output tokens "
         f"{outcome.usage_output_tokens if outcome.usage_output_tokens is not None else 'unknown'}"
     )
@@ -1068,9 +1135,10 @@ def scope_requests_after_round(ctx: Ctx, label: str) -> list[dict]:
     task scope and, when a human is at the terminal and the bound allows it,
     let them decide. Returns the files granted (empty: nothing changes).
 
-    Never silent: a grant needs the typed word ``allow`` (inside the project
-    profile) or ``expand`` (when any file is outside the profile); anything
-    else is a recorded deny. Protected paths can never be granted. Each
+    Never silent: a grant needs the explicit choice ``allow`` (inside the
+    project profile) or ``expand`` (when any file is outside the profile), by
+    word or menu number (PO-AMEND-UX1). Unrecognized input is asked again; only
+    ``deny`` or an interrupt records a deny. Protected paths can never be granted. Each
     decision is a write-once record bound to the run and its plan, which the
     result lists and acceptance re-checks."""
     config = ctx.config
@@ -1107,13 +1175,25 @@ def scope_requests_after_round(ctx: Ctx, label: str) -> list[dict]:
         return []
     outside = any(not r["in_profile"] for r in grantable)
     word = "expand" if outside else "allow"
-    prompt = (
-        f"Type '{word}' to add the allowable file(s) above to THIS task's scope and resume the implementer"
-        + (" (this goes beyond the project profile, for this task only)" if outside else "")
-        + ", anything else to deny: "
+    answer = ix.choose(
+        ctx.ask, ctx.out,
+        question="\nSCOPE DECISION:",
+        choices=[
+            ix.Choice(
+                word,
+                "add the allowable file(s) above to THIS task's scope and resume the implementer"
+                + (" (beyond the project profile, for this task only)" if outside else ""),
+            ),
+            ix.Choice("deny", "keep the scope; the run continues with what the implementer produced"),
+        ],
+        # PO-AMEND-UX1: unrecognized input is asked again, never a recorded
+        # deny; only a chosen answer or an interrupt ends the prompt.
+        invalid_limit=None,
     )
-    typed = ctx.ask(prompt).strip()
-    decision = "allow" if typed == word else "deny"
+    typed = answer.typed.strip()
+    decision = "allow" if answer.key == word else "deny"
+    if answer.key == ix.INTERRUPTED:
+        ctx.out("Interrupted: recorded as deny, so the scope is unchanged. The run continues so the completed work is kept.")
     seq = len(ctx.scope_decisions) + 1
     granted = []
     if decision == "allow":
@@ -1132,6 +1212,7 @@ def scope_requests_after_round(ctx: Ctx, label: str) -> list[dict]:
         "decision": decision,
         "typed": typed[:200],
         "required_word": word,
+        "answer": answer.via,
         "granted": granted,
         "decided_at": rd.iso(rd.utc_now()),
         "source": "interactive",
@@ -1532,7 +1613,7 @@ def render_result(
         }.get(r.get("trigger"), "")
         lines.append(
             f"  round {i}{trigger}: {r['outcome']} — turns {r['turns']}, tool calls {sum(r['tool_executions'].values())}, "
-            f"blocked {r['blocked_tool_calls']}, commands {r['command_runs']}, {r['duration_seconds']:.0f} s, "
+            f"{tool_counts_text(r)}, commands {r['command_runs']}, {r['duration_seconds']:.0f} s, "
             f"output tokens {r['usage_output_tokens'] if r['usage_output_tokens'] is not None else 'unknown'}"
         )
     for v in result["verifications"]:
@@ -1625,10 +1706,54 @@ def _accept_locked(run_dir: Path, config: AgentSessionConfig, *, ask: Ask, out: 
     accept_word = "accept" if reviewed else "accept-without-review"
     if not reviewed:
         out("\nWARNING: there is NO valid independent review of this change.")
-    answer = ask(f"\nType '{accept_word}' to apply this exact change to your repository (uncommitted), 'reject' to discard it, anything else to cancel: ").strip()
-    if answer not in (accept_word, "reject"):
-        out("Cancelled. Nothing was recorded.")
+    choices = [
+        ix.Choice(
+            accept_word,
+            "apply this exact change to your repository (uncommitted; AIDO never commits or pushes)"
+            + ("" if reviewed else " WITHOUT an independent review (a separate confirmation follows)"),
+        )
+    ]
+    if not reviewed:
+        choices.append(ix.Choice(
+            "review", "first get an independent reviewer-only review of this exact candidate (nothing is applied now)"
+        ))
+    choices += [
+        ix.Choice("reject", "discard the change; your repository is not touched"),
+        ix.Choice("show", "show the result, review findings and diff again"),
+        ix.Choice("cancel", "decide later; nothing is recorded (agent-accept continues it)"),
+    ]
+    without_review_confirmed = None
+    while True:
+        picked = ix.choose(ask, out, question="\nFINAL DECISION:", choices=choices)
+        if picked.key == "show":
+            out(render_result(c.result, reviews=reviews, notes=notes + c.warnings, diff_text=c.diff_text, history=history))
+            out(f"\nDecision subject SHA-256: {shown_sha}")
+            continue
+        if picked.key == accept_word and not reviewed:
+            # PO-AMEND-UX1: acceptance without an independent review needs a
+            # separate, deliberate confirmation.
+            sure = ix.yes_no(
+                ask, out,
+                question="\nNO INDEPENDENT REVIEW: no reviewer has checked this change. Apply it anyway?",
+                yes_word="accept-without-review",
+                yes_label="yes, apply it WITHOUT an independent review",
+                no_label="no, go back to the decision (nothing is recorded)",
+            )
+            if sure.key == "cancel":
+                out("Not applied. Nothing was recorded.")
+                continue
+            if sure.key != "accept-without-review":
+                picked = sure
+                break
+            without_review_confirmed = sure.via
+        break
+    if picked.key == "review":
+        out("Nothing was recorded. The run keeps awaiting your decision.")
+        return "review_requested"
+    if picked.key not in (accept_word, "reject"):
+        out(_not_recorded(picked))
         return "cancelled"
+    answer = picked.key
     # R-1: what was shown must still be exactly what is on disk.
     try:
         c2, reviews2, _, subject2, _h = _load_for_acceptance(run_dir)
@@ -1650,6 +1775,8 @@ def _accept_locked(run_dir: Path, config: AgentSessionConfig, *, ask: Ask, out: 
             "subject_sha256": shown_sha,
             "decision": decision,
             "typed": answer,
+            "answer": picked.via,
+            **({"without_review_confirmed": without_review_confirmed} if without_review_confirmed else {}),
             "valid_reviews": len(reviews2),
             "decided_at": rd.iso(rd.utc_now()),
             "observed_local_account": account(),
@@ -1774,7 +1901,10 @@ def status_text(run_dir: Path) -> str:
     nxt = {
         "awaiting_session_approval": f"ai-dev-orchestrator agent-approve --run-dir \"{run_dir}\"",
         "approved_ready_to_run": f"ai-dev-orchestrator agent-run --run-dir \"{run_dir}\" --transmit-approved-source --real-agent",
-        "awaiting_acceptance": f"ai-dev-orchestrator agent-accept --run-dir \"{run_dir}\"   (or first: agent-review-start --run-dir \"{run_dir}\" --review-config <file>)",
+        "awaiting_acceptance": (
+            f"ai-dev-orchestrator agent-accept --run-dir \"{run_dir}\"   (or, for a reviewer-only review first: "
+            f"agent-do --run-dir \"{run_dir}\" --project <project> --transmit-approved-source --real-agent)"
+        ),
         "approval_expired": "start a new session (agent-start); the approval expired before the run started",
         "apply_interrupted": "the apply was interrupted; inspect 'git status' / 'git diff' in the repository yourself",
         "apply_partial": "some files were written; inspect 'git status' / 'git diff' in the repository yourself",

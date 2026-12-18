@@ -659,8 +659,11 @@ def test_scope_request_denied_or_unasked_never_widens(env):
     profile = env.write_profile()
     grant(profile)
     run = _planned_run(env, profile, [{"writes": {"calc/ops.py": OPS_SUB}, "blocked_writes": ["setup.py", "calc/vendor/lib.py"]}])
-    result, out = execute(run, scope_answers=("allow",))  # outside the profile needs 'expand'
+    # Outside the profile the choice is 'expand': 'allow' is not one of the
+    # choices, so it is asked again (PO-AMEND-UX1), then denied explicitly.
+    result, out = execute(run, scope_answers=("allow", "deny"))
     assert "OUTSIDE the project profile" in out.text and "protected by the project profile" in out.text
+    assert "'allow' is not one of the choices." in out.text
     assert rd.read_json(run / "scope-expansions" / "01.json")["decision"] == "deny"
     assert result["status"] == "verified" and [c["path"] for c in result["changes"]["changes"]] == ["calc/ops.py"]
     assert len(result["implementer_rounds"]) == 1
@@ -826,10 +829,13 @@ def test_profile_changed_during_the_approval_prompt_sends_nothing(env):
     profile = env.write_profile()
     env.scenario(planner=[{"final_text": plan_reply(modify=["calc/ops.py"])}])
 
-    def ask(prompt):
-        if "'plan'" in prompt:
+    calls = []
+
+    def ask(prompt):  # 'plan', then 'transmit' typed while the profile is edited
+        calls.append(prompt)
+        if len(calls) == 1:
             return "plan"
-        if "'transmit'" in prompt:
+        if len(calls) == 2:
             _edit(profile)
             return "transmit"
         return "cancel"

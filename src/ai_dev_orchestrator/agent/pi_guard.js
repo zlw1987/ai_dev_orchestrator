@@ -26,6 +26,11 @@
 //   * (v4, P1-AUTOPLAN-1) refuses a parameterized command run with fewer
 //     non-flag arguments than the profile's `min_args` (an argument-less run
 //     of a test profile is the whole suite);
+//   * (v5, P1-DAILY-RELIABILITY GA-1) describes such a command as requiring
+//     its targets (it said "optional args ... no args = the full command"),
+//     and its refusals say "target", not "test target", since a module-id
+//     command need not be a test. Wording only: what is allowed or refused is
+//     exactly v4's;
 //   * appends every decision to an audit JSONL file AIDO reads afterwards.
 //
 // This is a policy layer inside the harness process, NOT a sandbox: Pi and
@@ -43,7 +48,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
-export const GUARD_VERSION = "aido-pi-guard.v4";
+export const GUARD_VERSION = "aido-pi-guard.v5";
 
 const PATH_READ_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const PATH_WRITE_TOOLS = new Set(["edit", "write"]);
@@ -220,7 +225,7 @@ export class Guard {
     if (!Array.isArray(args)) return "args must be a list of strings";
     const minArgs = spec && Number.isInteger(spec.min_args) ? spec.min_args : 0;
     if (args.length === 0) {
-      if (minArgs > 0) return `needs at least ${minArgs} test target argument(s); running it without one is not authorized (use a specific test file or test id)`;
+      if (minArgs > 0) return `needs at least ${minArgs} target argument(s); running it without one is not authorized (use a specific ${spec.kind === "pytest_node" ? "test file or test id" : "module or test id"})`;
       return null;
     }
     if (!spec) return "this command accepts no arguments";
@@ -237,7 +242,7 @@ export class Guard {
       if (err !== null) return `argument '${a}': ${err}`;
     }
     const targets = args.filter((a) => !a.startsWith("-")).length;
-    if (targets < minArgs) return `needs at least ${minArgs} test target argument(s), not only flags`;
+    if (targets < minArgs) return `needs at least ${minArgs} target argument(s), not only flags`;
     return null;
   }
 
@@ -336,6 +341,11 @@ export function commandToolDefinition(guard) {
       ? "pytest node ids (path[::Class][::test]) under " + s.prefixes.join(", ")
       : "dotted module/test ids under " + s.prefixes.join(", ");
     const flags = (s.allowed_flags || []).length ? `; flags ${s.allowed_flags.join(" ")}` : "";
+    const minArgs = Number.isInteger(s.min_args) ? s.min_args : 0;
+    if (minArgs > 0) {
+      // Same wording as AIDO's own description (session.command_descriptions).
+      return `${id}: ${c.description} (requires at least ${minArgs} and up to ${s.max_args} args: ${what}${flags}; at least ${minArgs} must be a target, not a flag; running it without one is refused)`;
+    }
     return `${id}: ${c.description} (optional args: up to ${s.max_args} ${what}${flags}; no args = the full command)`;
   };
   const listing = ids.map(describe).join("; ");
