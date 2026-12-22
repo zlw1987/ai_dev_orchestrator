@@ -220,6 +220,7 @@ def load_candidate(run_dir: Path) -> Candidate:
         rendered.append(text)
         pre_images[change.path] = pre
         post_images[change.path] = post
+    _check_tester_files(result, post_images)
     if "".join(rendered).encode("utf-8") != diff_bytes:
         raise _fail("diff_inconsistent", f"{rd.DIFF_FILE} is not the diff of the baseline and the candidate post-images")
 
@@ -314,6 +315,8 @@ def _granted_scope(run_dir: Path, plan: dict, inputs: FrozenInputs, result: dict
 
 
 def _under(rel: str, entry: str) -> bool:
+    if entry == "":  # WS-1 Workspace Mode: the whole workspace
+        return True
     return rel.startswith(entry) if entry.endswith("/") else rel == entry
 
 
@@ -343,16 +346,30 @@ def candidate_subject(c: Candidate) -> dict:
     }
 
 
+def _check_tester_files(result: dict, post_images: dict[str, bytes]) -> None:
+    """R-BETA-3: every test an independent Tester wrote for this task is in the
+    candidate with the Tester's original bytes."""
+    for rel, digest in (result.get("tester_files") or {}).items():
+        if rel not in post_images or sha256_bytes(post_images[rel]) != digest:
+            raise _fail("tester_tests_changed", f"the candidate does not hold the Tester's original test {rel}")
+
+
 def collect_reviews(c: Candidate) -> tuple[list[dict], list[str]]:
     """Every completed, valid review bound to this candidate, plus notes about
     reviews that exist but are not usable (pending, failed).
+
+    An INCOMPLETE team review (a required reviewer is missing) is returned too,
+    as evidence to show and bind, with ``complete`` False: it never counts as a
+    completed review (R-BETA-1; :func:`completed_reviews`).
 
     A review-only result whose plan is not bound to exactly this candidate is
     an inconsistency and refuses; it is never silently skipped."""
     reviews: list[dict] = []
     notes: list[str] = []
     original = c.result.get("review") or {}
-    if original.get("status") == "valid":
+    # WS-A12: an INCOMPLETE team review is still shown (its merged document
+    # says which required review is missing and that it is not an approval).
+    if original.get("status") == "valid" or (original.get("status") == "incomplete" and original.get("gate")):
         rel = original.get("review_file", "review/review.json")
         try:
             data = (c.run_dir / rel).read_bytes()
@@ -361,9 +378,11 @@ def collect_reviews(c: Candidate) -> tuple[list[dict], list[str]]:
             raise _fail("review_evidence_missing", "the session's review record is missing or unreadable") from None
         if "review_sha256" in original and original["review_sha256"] != sha256_bytes(data):
             raise _fail("review_evidence_changed", "the session's review record no longer matches the result")
+        complete = original["status"] == "valid"
         reviews.append(
             {"id": "session", "kind": "session_review", "model": original.get("model"), "file": rel,
-             "sha256": sha256_bytes(data), "verdict": body.get("verdict"), "body": body}
+             "sha256": sha256_bytes(data), "verdict": body.get("verdict"), "body": body, "complete": complete,
+             **({} if complete else {"status": "incomplete"})}
         )
     reviews_root = c.run_dir / rd.REVIEWS_DIR
     if reviews_root.is_dir():
@@ -395,9 +414,18 @@ def collect_reviews(c: Candidate) -> tuple[list[dict], list[str]]:
             reviews.append(
                 {"id": d.name, "kind": "review_only", "model": review.get("model"),
                  "file": f"{rd.REVIEWS_DIR}/{d.name}/{review['review_file']}", "sha256": sha256_bytes(data),
-                 "verdict": body.get("verdict"), "body": body}
+                 "verdict": body.get("verdict"), "body": body, "complete": True,
+                 # The destination the review's approved plan froze (checked against
+                 # the actual route before anything was sent).
+                 "reviewer": {"endpoint_id": plan.get("reviewer", {}).get("endpoint_id"),
+                              "endpoint": plan.get("provider", {}).get("endpoint"),
+                              "model": plan.get("reviewer", {}).get("model")}}
             )
     return reviews, notes
+
+
+def completed_reviews(reviews: list[dict]) -> list[dict]:
+    return [r for r in reviews if r["complete"]]
 
 
 def collect_review_history(c: Candidate) -> list[dict]:
@@ -418,7 +446,8 @@ def collect_review_history(c: Candidate) -> list[dict]:
     for cyc in cycles:
         n = cyc.get("cycle")
         entry: dict = {"cycle": n, "is_final": n == final_cycle, "status": (cyc.get("review") or {}).get("status"),
-                       "model": (cyc.get("review") or {}).get("model"), "body": None, "response_text": None}
+                       "model": (cyc.get("review") or {}).get("model"), "body": None, "response_text": None,
+                       **({"step": cyc["step"]} if cyc.get("step") else {})}
         rv = cyc.get("review") or {}
         if not entry["is_final"] and rv.get("status") == "valid":
             try:
@@ -445,10 +474,19 @@ def collect_review_history(c: Candidate) -> list[dict]:
     return history
 
 
-def acceptance_subject(c: Candidate, reviews: list[dict], history: list[dict] | None = None) -> dict:
-    """The exact subject of a human acceptance decision."""
+def acceptance_subject(
+    c: Candidate, reviews: list[dict], history: list[dict] | None = None, completeness: dict | None = None
+) -> dict:
+    """The exact subject of a human acceptance decision. ``completeness``
+    (Workspace Mode): which required reviewers' reviews exist."""
     subject = candidate_subject(c)
-    subject["reviews"] = [{k: r[k] for k in ("id", "kind", "model", "file", "sha256", "verdict")} for r in reviews]
+    subject["reviews"] = [
+        {**{k: r[k] for k in ("id", "kind", "model", "file", "sha256", "verdict")},
+         **({"status": r["status"]} if r.get("status") else {})}
+        for r in reviews
+    ]
+    if completeness is not None:
+        subject["review_completeness"] = completeness
     if history:
         subject["review_history"] = [
             {k: h.get(k) for k in ("cycle", "is_final", "status", "model", "review_file", "review_sha256", "response_file", "response_sha256")}

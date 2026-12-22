@@ -1355,7 +1355,10 @@ TAMPERS = {
     "workspace digest": "UPDATE plan_activations SET target_workspace_sha256 = ?",
     "activation challenge": "UPDATE plan_activations SET challenge_id = ?",
     "step issuance policy": "UPDATE step_contract_issuances SET policy_sha256 = ?",
-    "a held ticket": "INSERT INTO dispatch_tickets SELECT 'ee' || substr(ticket_id, 3), project_run_id, "
+    # The forged id must differ from the real (random uuid4) one even when that
+    # one already starts with 'ee' (1 in 256 runs would collide on the primary key).
+    "a held ticket": "INSERT INTO dispatch_tickets SELECT CASE WHEN substr(ticket_id, 1, 2) = 'ee' THEN 'dd' "
+                     "ELSE 'ee' END || substr(ticket_id, 3), project_run_id, "
                      "step_run_id, step_contract_sha256, attempt, 'verifier', 'verifying', 99, issued_at, NULL, "
                      "'{}', ?, issued_at FROM dispatch_tickets",
     "an answered ticket": "UPDATE dispatch_tickets SET consumed_request_id = ?",

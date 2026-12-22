@@ -53,6 +53,7 @@ from ai_dev_orchestrator.agent import pi_harness as ph
 from ai_dev_orchestrator.agent import prompts as pr
 from ai_dev_orchestrator.agent import run_dir as rd
 from ai_dev_orchestrator.agent.config import (
+    MAX_TASK_STEPS,
     SCHEMA_V3,
     AgentConfigError,
     AgentSessionConfig,
@@ -64,6 +65,7 @@ from ai_dev_orchestrator.agent.locks import AgentLockBusy, operation_lock
 from ai_dev_orchestrator.agent.workspace import (
     AgentWorkspaceRefused,
     check_copy,
+    config_scope,
     contains_protected,
     copy_inconsistency_text,
     copy_tracked_files,
@@ -71,6 +73,7 @@ from ai_dev_orchestrator.agent.workspace import (
     observe_workspace,
     resolve_editable,
     sha256_bytes,
+    under,
 )
 
 Ask = Callable[[str], str]
@@ -99,6 +102,8 @@ DISCOVERY_SCHEMA = "aido-planning-discovery.v1"
 MAX_REQUEST_BYTES = 32 * 1024
 MAX_LISTED_FILES = 3000
 MAX_PLANNING_ROUNDS = 3
+# WS-A13: Workspace Mode re-plans after each answered clarification; still finite.
+MAX_WORKSPACE_PLANNING_ROUNDS = 5
 PER_TASK_APPROVAL_TTL = timedelta(minutes=60)
 DEFAULT_CONSENT_DAYS = 90
 TASK_VERIFY_ID = "task_verify"
@@ -108,7 +113,7 @@ RETRY_ELIGIBLE = ("completed",)
 INSTRUCTION_NAMES = ("readme", "readme.md", "readme.rst", "readme.txt", "claude.md", "agents.md", "contributing.md",
                      "contributing.rst", "contributing")
 MODEL_FIELDS = ("model", "context_window", "max_output_tokens", "reasoning", "thinking", "supports_reasoning_effort",
-                "supports_store", "thinking_format")
+                "supports_store", "thinking_format", "endpoint")
 
 
 class PlanningRefused(Exception):
@@ -173,6 +178,20 @@ def _texts(values: list[str]) -> list[str]:
     return values
 
 
+class PlannedStep(_Strict):
+    """WS-A14: one step of a multi-step plan (Workspace Mode). Inert text:
+    ``files`` guide the implementer; ``verification_targets`` must be targets of
+    the plan itself (AIDO keeps only the ones the human left in the plan)."""
+
+    title: str = Field(min_length=1, max_length=200)
+    goal: str = Field(min_length=1, max_length=PLAN_TEXT_MAX)
+    files: list[str] = Field(default_factory=list, max_length=50)
+    verification_targets: list[str] = Field(default_factory=list, max_length=20)
+
+    _v = field_validator("title", "goal")(lambda cls, v: _nonblank(v))
+    _f = field_validator("files", "verification_targets")(lambda cls, v: _texts(v))
+
+
 class ModelTaskPlan(_Strict):
     """The planner's reply: inert text, never authority until AIDO validates it
     against the profile and a human approves the resulting scope."""
@@ -186,6 +205,9 @@ class ModelTaskPlan(_Strict):
     approach: list[str] = Field(max_length=20)
     uncertainties: list[str] = Field(max_length=20)
     questions: list[str] = Field(max_length=10)
+    # WS-A14 (Workspace Mode only): an optional ordered breakdown; absent or
+    # empty means one step.
+    steps: list[PlannedStep] = Field(default_factory=list, max_length=MAX_TASK_STEPS)
 
     _o = field_validator("objective")(lambda cls, v: _nonblank(v))
     _t = field_validator("acceptance_criteria", "approach", "uncertainties", "questions", "commands")(lambda cls, v: _texts(v))
@@ -329,9 +351,7 @@ def check_create(rel: str, facts: RepoFacts, profile: AgentSessionConfig) -> tup
         return "invalid", "already a tracked file (it belongs under modify)"
     if any(p.lower() == rel.lower() for p in facts.tracked) and not rel.endswith("/"):
         return "invalid", "differs only in case from a tracked file"
-    inside = any(
-        (rel.startswith(c) if c.endswith("/") else rel == c) for c in facts.ceiling_create
-    )
+    inside = any(under(rel, c) for c in facts.ceiling_create)
     if inside:
         return "ok", "inside the project profile's create scope"
     allowed = profile.planning.allow_scope_expansion
@@ -391,6 +411,17 @@ class Scope:
     pairing: str = "primary"
     edit_log: list[dict] = field(default_factory=list)
     plan_round: int = 1
+    # WS-A14: the planner's ordered steps (dicts: title, goal, files, targets);
+    # steps_disabled = the human chose one step ("steps off").
+    steps: list[dict] = field(default_factory=list)
+    steps_disabled: bool = False
+    # WS-A13: questions the human chose NOT to answer ("skip"). They never
+    # disappear: shown in the plan, confirmed again at ok, and carried to the
+    # implementer and the reviewers as unresolved.
+    unresolved_questions: list[str] = field(default_factory=list)
+
+    def active_steps(self) -> list[dict]:
+        return [] if self.steps_disabled or len(self.steps) < 2 else list(self.steps)
 
     def of(self, kind: str) -> list[Item]:
         return [i for i in self.items if i.kind == kind]
@@ -425,6 +456,14 @@ class Scope:
             out.append(f"more than {lim.max_verification_targets} verification targets")
         if not any(i.effective or i.status == "needs_expansion" for i in self.of("modify") + self.of("create")):
             out.append("the scope names no file to modify or create")
+        if self.steps and profile.workspace is None:
+            out.append("a multi-step plan (steps) needs Workspace Mode; plan the task as one step")
+        if profile.workspace is not None and lim.verify_with is not None and not any(
+            i.effective for i in self.of("target")
+        ):
+            # WS-1: without a target AIDO would verify with the project's whole
+            # suite, whose state the task does not own (it may already fail).
+            out.append("name at least one verification target (a test file or test id) for this task")
         return out
 
     def pending(self) -> list[Item]:
@@ -442,6 +481,9 @@ class Scope:
             "pairing": self.pairing,
             "edit_log": list(self.edit_log),
             "plan_round": self.plan_round,
+            **({"steps": [dict(st) for st in self.steps]} if self.steps else {}),
+            **({"steps_disabled": True} if self.steps_disabled else {}),
+            **({"unresolved_questions": list(self.unresolved_questions)} if self.unresolved_questions else {}),
         }
 
 
@@ -479,6 +521,10 @@ def assess_plan(plan: ModelTaskPlan, facts: RepoFacts, profile: AgentSessionConf
             add("command", cid, profile.commands[cid].description, "planner", "ok", "a profile command")
         else:
             add("command", cid, "", "planner", "invalid", "not a command of this project")
+    scope.steps = [
+        {"title": st.title, "goal": st.goal, "files": list(st.files), "targets": list(st.verification_targets)}
+        for st in plan.steps
+    ]
     return scope
 
 
@@ -728,7 +774,7 @@ def _facts(profile: AgentSessionConfig, obs, ceiling, root: Path) -> RepoFacts:
 
 
 def start_planning(profile_path: Path, request_bytes: bytes, *, out: Out, ask: Ask | None,
-                   environ: dict | None = None) -> PlanningSession | None:
+                   environ: dict | None = None, workspace_authorization: dict | None = None) -> PlanningSession | None:
     """Check authority, prove the repository, write the planning records and
     make the disposable planning copy. Returns None when the human cancels the
     per-task approval (nothing is sent then)."""
@@ -747,7 +793,7 @@ def start_planning(profile_path: Path, request_bytes: bytes, *, out: Out, ask: A
     try:
         with operation_lock("workspace", profile.workspace_path, operation="agent-plan"):
             obs = observe_workspace(profile)
-            ceiling = resolve_editable(obs, list(profile.editable_paths), profile.protected_paths)
+            ceiling = config_scope(obs, profile)
             ph.harness_identity(profile)
             _validate_commands(profile)
     except (AgentWorkspaceRefused, ph.HarnessSetupError, AgentLockBusy, AgentSessionRefused) as exc:
@@ -758,9 +804,30 @@ def start_planning(profile_path: Path, request_bytes: bytes, *, out: Out, ask: A
         if status != "ok":
             raise _refuse("mandatory_target_missing", f"the profile's mandatory target {t!r}: {note}")
 
-    out(disclosure(profile))
-    consent, why = check_consent(profile_path, profile, raw)
-    if consent is not None:
+    if profile.workspace is not None:
+        # WS-1: Workspace Mode is authorized only by a workspace authorization
+        # (never by a project planning consent or a per-task approval).
+        from ai_dev_orchestrator.agent.session import _authorization_ref
+        from ai_dev_orchestrator.agent.workspace_mode import check_record
+
+        why = check_record(workspace_authorization, profile) if workspace_authorization is not None else "none was given"
+        if why != "valid":
+            raise _refuse("workspace_authorization_missing", f"this workspace is not authorized ({why})")
+        consent = None
+        authority = {
+            "schema": APPROVAL_SCHEMA,
+            "kind": "workspace_authorization",
+            "subject": authority_subject(profile_path, profile, raw),
+            "workspace_authorization": _authorization_ref(workspace_authorization),
+        }
+        out(f"Planning: {profile.planner.model} reads the workspace copy (read-only) under the "
+            f"{workspace_authorization.get('scope')} workspace authorization.")
+    else:
+        out(disclosure(profile))
+        consent, why = check_consent(profile_path, profile, raw)
+    if profile.workspace is not None:
+        pass  # the workspace authorization above is the planning authority
+    elif consent is not None:
         authority = {
             "schema": APPROVAL_SCHEMA,
             "kind": "project_consent",
@@ -834,6 +901,14 @@ def _authority_still_valid(ps: PlanningSession) -> None:
     or the per-task approval."""
     _require_current_profile(ps)
     record = rd.read_json(ps.dir / AUTHORITY_FILE)
+    if record.get("kind") == "workspace_authorization":
+        from ai_dev_orchestrator.agent.session import AgentSessionRefused, _check_approval_authorization
+
+        try:
+            _check_approval_authorization(record, ps.profile)
+        except AgentSessionRefused as exc:
+            raise _refuse("planning_authority_missing", str(exc)) from None
+        return
     if record.get("kind") == "project_consent":
         consent, why = check_consent(ps.profile_path, ps.profile, ps.profile_raw)
         if consent is None or consent["_sha256"] != record.get("consent_sha256"):
@@ -850,18 +925,20 @@ def run_planner(ps: PlanningSession, *, out: Out, environ: dict | None = None, f
     authority no longer holds before the continuation, the record of what was
     sent is still written and the refusal is raised."""
     from ai_dev_orchestrator.agent.session import (
-        BASE_URL_ENV, Ctx, _scrub_pi_files, check_base_url, read_key, run_harness,
+        Ctx, _scrub_pi_files, resolve_routes, route_secrets, run_harness,
     )
 
     env = os.environ if environ is None else environ
     rounds_dir = ps.dir / ROUNDS_DIR
     n = 1 + len(list(rounds_dir.glob("p*.json"))) if rounds_dir.is_dir() else 1
-    if n > MAX_PLANNING_ROUNDS:
-        raise _refuse("planning_rounds_exhausted", f"at most {MAX_PLANNING_ROUNDS} planning rounds per task")
+    limit = MAX_WORKSPACE_PLANNING_ROUNDS if ps.profile.workspace is not None else MAX_PLANNING_ROUNDS
+    if n > limit:
+        raise _refuse("planning_rounds_exhausted", f"at most {limit} planning rounds per task")
     _authority_still_valid(ps)
     identity = ph.harness_identity(ps.profile)
-    base_url = check_base_url(ps.profile, env.get(BASE_URL_ENV))
-    api_key = read_key(env)
+    routes = resolve_routes(ps.profile, env)
+    route = routes[ps.profile.role_endpoint_id(ps.profile.planner)]
+    base_url, api_key = route.base_url, route.api_key
     guard_path = ps.dir / "harness" / "pi_guard.js"
     if not guard_path.exists():
         rd.write_once(guard_path, ph.GUARD_SOURCE.read_bytes())
@@ -869,7 +946,8 @@ def run_planner(ps: PlanningSession, *, out: Out, environ: dict | None = None, f
     ctx = Ctx(
         run_dir=ps.dir, config=ps.profile, plan={"run_id": ps.dir.name}, identity=identity, base_url=base_url,
         api_key=api_key, agent_root=agent_root, session_root=ps.facts.root, guard_path=guard_path,
-        scrub=ph.make_scrubber([api_key, base_url]), out=out, task_text=ps.request_text, editable=[],
+        scrub=ph.make_scrubber(route_secrets(routes)), out=out, task_text=ps.request_text, editable=[],
+        routes=routes,
     )
     tools = ph.tools_for("reviewer", identity, reviewer_tools="read_only")
     prompt = build_planner_prompt(ps, feedback=feedback, previous=previous)
@@ -977,8 +1055,10 @@ def build_planner_prompt(ps: PlanningSession, *, feedback: str | None = None, pr
         listing_truncated=ps.discovery["listing_truncated"],
         instruction_files=ps.discovery["instruction_files"],
         test_files=ps.discovery["test_files"],
-        ceiling_editable=list(profile.editable_paths),
-        ceiling_create=list(profile.create_paths),
+        ceiling_editable=(["the whole workspace (every listed file that is UTF-8 text, except protected paths)"]
+                          if profile.workspace is not None else list(profile.editable_paths)),
+        ceiling_create=(["anywhere in the workspace (except protected paths, .git and credential/database files)"]
+                        if profile.workspace is not None else list(profile.create_paths)),
         protected=list(profile.protected_paths),
         commands=command_descriptions(profile),
         verification_text=ver,
@@ -988,6 +1068,7 @@ def build_planner_prompt(ps: PlanningSession, *, feedback: str | None = None, pr
                 f"{lim.max_verification_targets} verification targets"),
         feedback=feedback,
         previous_plan_json=json.dumps(previous, indent=1) if previous else None,
+        workspace_mode=profile.workspace is not None,
     )
 
 
@@ -1005,6 +1086,8 @@ Plan commands:
   clarify <text>         add a clarification or answer a question (passed to the implementer)
   criterion <text>       add an acceptance criterion
   pairing primary|reverse  switch which model implements and which reviews
+  steps on|off           Workspace Mode: run the planner's steps one by one, or the whole task as one step
+  answer <text>          answer the planner's (unresolved) questions; the planner plans again
   replan <feedback>      ask the planner to plan again with your feedback
   cancel                 stop; nothing is implemented"""
 
@@ -1014,11 +1097,17 @@ def models_for(profile: AgentSessionConfig, pairing: str) -> tuple[str, str]:
     return (rev, imp) if pairing == "reverse" else (imp, rev)
 
 
+def _head_label(head: str) -> str:
+    from ai_dev_orchestrator.agent.workspace_mode import head_label
+
+    return head_label(head)
+
+
 def render_scope(ps: PlanningSession, scope: Scope) -> str:
     profile = ps.profile
     imp, rev = models_for(profile, scope.pairing)
     lines = [
-        f"TASK PLAN  {ps.dir.name}  (planner {profile.planner.model}, round {scope.plan_round}; HEAD {ps.facts.head[:12]})",
+        f"TASK PLAN  {ps.dir.name}  (planner {profile.planner.model}, round {scope.plan_round}; HEAD {_head_label(ps.facts.head)})",
         "",
         "YOUR REQUEST (authoritative):",
         *("  | " + l for l in ps.request_text.splitlines()),
@@ -1054,15 +1143,46 @@ def render_scope(ps: PlanningSession, scope: Scope) -> str:
                      f"({' '.join([profile.commands[vc].executable, *profile.commands[vc].args])}).")
     block("COMMANDS the implementer may use (besides the test command and AIDO's verification):", "command")
     for title, values in (("APPROACH (advice for the implementer):", scope.approach),
-                          ("UNCERTAINTIES:", scope.uncertainties),
-                          ("QUESTIONS for you (answer with: clarify <text>):", scope.questions),
+                          (("ASSUMPTIONS the planner made (typing ok ACCEPTS them; to change one: replan <feedback> "
+                            "or clarify <text>):") if ps.profile.workspace is not None else "UNCERTAINTIES:",
+                           scope.uncertainties),
+                          ("QUESTIONS for you (answer with: " + ("answer" if ps.profile.workspace is not None else "clarify")
+                           + " <text>):", scope.questions),
                           ("YOUR CLARIFICATIONS:", scope.clarifications)):
         if values:
             lines.append(title)
             lines += [f"  - {v}" for v in values]
-    lines.append(f"MODELS: implementer {imp}, independent reviewer {rev} (pairing {scope.pairing}); "
-                 f"correction budget {profile.correction.max_rounds}")
+    if scope.unresolved_questions:
+        lines.append("UNRESOLVED QUESTIONS (you chose to proceed without answering; the implementer and the reviewers "
+                     "are told they are unresolved -- answer them with: answer <text>):")
+        lines += [f"  ! {q}" for q in scope.unresolved_questions]
+    if scope.steps:
+        if scope.active_steps():
+            lines.append(f"STEPS ({len(scope.steps)}; each is implemented, verified with its targets and reviewed before "
+                         "the next starts; at the end AIDO verifies the whole task; 'steps off' runs it as one step):")
+            effective_targets = set(effective_targets_of(scope))
+            for n, st in enumerate(scope.steps, 1):
+                kept = [t for t in st["targets"] if t in effective_targets]
+                lines.append(f"  {n}. {st['title']}")
+                lines += ["       " + l for l in st["goal"].splitlines()]
+                if st["files"]:
+                    lines.append("       files: " + ", ".join(st["files"]))
+                lines.append("       verified with: " + (", ".join(kept) if kept else "the whole task verification"))
+        else:
+            lines.append("STEPS: one step" + (" (you chose 'steps off'; 'steps on' restores the planner's "
+                                               f"{len(scope.steps)} steps)" if scope.steps_disabled else ""))
+    if profile.multi_reviewer:
+        revs = "; ".join(f"{r.model} ({'required' if r.required else 'advisory'})" for r in profile.reviewers)
+        lines.append(f"MODELS: implementer {imp}, independent reviewers {revs}; every required reviewer must approve; "
+                     f"correction budget {profile.correction.max_rounds}" + (" per step" if scope.active_steps() else ""))
+    else:
+        lines.append(f"MODELS: implementer {imp}, independent reviewer {rev} (pairing {scope.pairing}); "
+                     f"correction budget {profile.correction.max_rounds}" + (" per step" if scope.active_steps() else ""))
     return "\n".join(lines)
+
+
+def effective_targets_of(scope: Scope) -> list[str]:
+    return [t.value for t in scope.of("target") if t.effective]
 
 
 def _add_item(ps: PlanningSession, scope: Scope, kind: str, value: str) -> str:
@@ -1121,6 +1241,16 @@ def apply_edit(ps: PlanningSession, scope: Scope, line: str) -> str:
             return "usage: criterion <text>"
         scope.acceptance_criteria.append(rest[:600])
         return "acceptance criterion added"
+    if word == "steps":
+        if rest not in ("on", "off"):
+            return "usage: steps on|off"
+        if not scope.steps or (ps.profile.workspace is None):
+            return "this plan has no steps"
+        if len(scope.steps) < 2:
+            return "the planner proposed a single step"
+        scope.steps_disabled = rest == "off"
+        return ("the task runs as ONE step" if scope.steps_disabled
+                else f"the task runs in {len(scope.steps)} steps")
     if word == "pairing":
         if rest not in ("primary", "reverse"):
             return "usage: pairing primary|reverse"
@@ -1160,7 +1290,12 @@ def derive_task_config(ps: PlanningSession, scope: Scope, scope_sha: str) -> dic
     modify = scope.effective("modify")
     create = scope.effective("create")
     data["editable_paths"] = modify
-    if create:
+    if profile.workspace is not None:
+        # WS-1: the plan guides the work; the whole workspace stays the
+        # session's scope (the planned files are listed in the task text).
+        data["editable_paths"] = []
+        data.pop("create", None)
+    elif create:
         base = (profile.create.model_dump(mode="json") if profile.create is not None
                 else {"max_files": 20, "max_file_bytes": 512 * 1024})
         data["create"] = {**base, "paths": create}
@@ -1194,6 +1329,27 @@ def derive_task_config(ps: PlanningSession, scope: Scope, scope_sha: str) -> dic
         if "parameters" in commands[vc]:
             commands[vc]["parameters"]["min_args"] = max(1, commands[vc]["parameters"].get("min_args", 0))
         data["verification"] = {"command": vc}
+    steps = scope.active_steps() if profile.workspace is not None else []
+    if steps:
+        task_steps = []
+        effective = set(effective_targets_of(scope))
+        mandatory = [t.value for t in scope.of("target") if t.mandatory]
+        for n, st in enumerate(steps, 1):
+            targets = mandatory + [t for t in st["targets"] if t in effective and t not in mandatory]
+            vid = data["verification"]["command"]
+            if vw is not None and [t for t in targets if t not in mandatory]:
+                vid = f"aido_step{n}_verify"
+                p = profile.commands[vw]
+                commands[vid] = {
+                    "executable": p.executable,
+                    "args": [*p.args, *targets],
+                    "timeout_seconds": p.timeout_seconds,
+                    "max_output_bytes": p.max_output_bytes,
+                    "description": f"AIDO's verification for step {n} (its planned test targets; no arguments)",
+                }
+            task_steps.append({"title": st["title"], "goal": st["goal"], "files": list(st["files"])[:50],
+                               "verification": vid})
+        data["task_steps"] = task_steps
     data["commands"] = commands
     if scope.pairing == "reverse":
         imp, rev = data["implementer"], data["reviewer"]
@@ -1211,7 +1367,7 @@ def derive_task_config(ps: PlanningSession, scope: Scope, scope_sha: str) -> dic
         "request_sha256": sha256_bytes(ps.request_text.encode("utf-8")),
         "planned_head": ps.facts.head,
         "pairing": scope.pairing,
-        "ceiling_editable_paths": list(profile.editable_paths),
+        "ceiling_editable_paths": [""] if profile.workspace is not None else list(profile.editable_paths),
         "ceiling_create_paths": list(profile.create_paths),
         "protected_paths": list(profile.planning.protected_paths),
     }
@@ -1250,13 +1406,26 @@ def render_task_text(ps: PlanningSession, scope: Scope, scope_sha: str) -> str:
     if scope.approach:
         lines += ["", "Planned approach (advice):", *(f"- {a}" for a in scope.approach)]
     if scope.uncertainties:
-        lines += ["", "Known uncertainties:", *(f"- {u}" for u in scope.uncertainties)]
+        heading = ("Assumptions the human accepted with the plan (if one turns out wrong, say so in your final "
+                   "message; do not silently decide otherwise):" if ps.profile.workspace is not None
+                   else "Known uncertainties:")
+        lines += ["", heading, *(f"- {u}" for u in scope.uncertainties)]
     reasons = [f"- {i.value}: {i.reason}" for i in scope.items if i.kind in ("modify", "create") and i.effective]
     if reasons:
         lines += ["", "Planned files:", *reasons]
     targets = [i.value for i in scope.items if i.kind == "target" and i.effective]
     if targets:
         lines += ["", "Verification targets: " + ", ".join(targets)]
+    if scope.unresolved_questions:
+        lines += ["", "UNRESOLVED questions (the human chose to proceed without answering them; do not guess silently: "
+                      "choose the most conservative reasonable behaviour and state your assumption in your final message):",
+                  *(f"- {q}" for q in scope.unresolved_questions)]
+    steps = scope.active_steps() if ps.profile.workspace is not None else []
+    if steps:
+        lines += ["", f"Steps ({len(steps)}; AIDO runs them one at a time, each implemented, verified and reviewed "
+                      "before the next):"]
+        for n, st in enumerate(steps, 1):
+            lines.append(f"{n}. {st['title']}: {st['goal']}" + (f" (files: {', '.join(st['files'])})" if st["files"] else ""))
     lines += ["", f"(planning record {ps.dir.name}; approved scope sha256 {scope_sha})", ""]
     return "\n".join(lines)
 
@@ -1289,6 +1458,9 @@ def finalize(ps: PlanningSession, scope: Scope, *, out: Out) -> Path:
             "targets": [t.value for t in scope.of("target") if t.effective],
             "commands": scope.effective("command"),
             "expansions": [i.value for i in scope.items if i.status == "needs_expansion" and i.expansion_approved],
+            **({"steps": [st["title"] for st in scope.active_steps()]}
+               if ps.profile.workspace is not None and scope.active_steps() else {}),
+            **({"unresolved_questions": list(scope.unresolved_questions)} if scope.unresolved_questions else {}),
         },
         "finalized_at": rd.iso(rd.utc_now()),
     }
@@ -1327,21 +1499,27 @@ def cancel(ps: PlanningSession, reason: str) -> None:
 
 
 def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, environ: dict | None = None,
-              pairing: str = "primary") -> Path | None:
+              pairing: str = "primary", workspace_authorization: dict | None = None) -> Path | None:
     """The whole interactive planning step of the daily workflow. Returns the
     session run directory (awaiting the session approval) or None when the
     human cancelled or planning produced no usable plan."""
-    ps = start_planning(profile_path, request_bytes, out=out, ask=ask, environ=environ)
+    ps = start_planning(profile_path, request_bytes, out=out, ask=ask, environ=environ,
+                        workspace_authorization=workspace_authorization)
     if ps is None:
         return None
     record = run_planner(ps, out=out, environ=environ)
     scope: Scope | None = None
+    answered_rounds: set[int] = set()
     while True:
         if record["status"] == "valid" and (scope is None or scope.plan_round != record["round"]):
             kept, kept_pairing = (scope.clarifications, scope.pairing) if scope is not None else ([], pairing)
+            kept_unresolved = list(scope.unresolved_questions) if scope is not None else []
+            kept_steps_off = scope.steps_disabled if scope is not None else False
             scope = _scope_from_record(record)
             scope.clarifications = list(kept)
             scope.pairing = kept_pairing
+            scope.unresolved_questions = kept_unresolved
+            scope.steps_disabled = kept_steps_off and len(scope.steps) >= 2
         if scope is None:
             out("\nPLANNING PRODUCED NO USABLE PLAN (round {}: {}).".format(record["round"], record["status"]))
             for e in record["errors"][:15]:
@@ -1354,6 +1532,22 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
             record = _replan(ps, answer, record, out=out, environ=environ)
             continue
         out("\n" + render_scope(ps, scope))
+        if ps.profile.workspace is not None and scope.questions and scope.plan_round not in answered_rounds:
+            # WS-A13: blocking questions are answered (or explicitly skipped)
+            # before anything else; the answer goes back to the planner.
+            answered_rounds.add(scope.plan_round)
+            step = _clarify(ps, scope, record, ask=ask, out=out, environ=environ)
+            if step is None:
+                return None
+            if step == "skipped":
+                continue
+            record = step
+            if record["status"] != "valid":
+                out("The planner could not produce a usable plan from your answer; the previous plan stays shown "
+                    "(type replan <feedback> to try again, or cancel).")
+                for e in record["errors"][:10]:
+                    out(f"  - {e}")
+            continue
         problems = scope.errors(ps.profile) + [f"{i.id} {i.value} needs your decision (expand or remove)" for i in scope.pending()]
         if problems:
             out("\nBefore you can continue: " + "; ".join(problems))
@@ -1373,6 +1567,27 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
                 scope.edit_log.append({"typed": "ok", "result": "refused: decisions pending", "at": rd.iso(rd.utc_now())})
                 out("Not yet: " + "; ".join(problems))
                 continue
+            if scope.unresolved_questions:
+                # WS-A13: an unresolved question is confirmed again, by name,
+                # every time the plan is approved; it never disappears silently.
+                out(f"\n{len(scope.unresolved_questions)} question(s) are still UNRESOLVED:")
+                out("\n".join(f"  ! {q}" for q in scope.unresolved_questions))
+                confirm = ix.yes_no(ask, out, question="Approve the plan with these questions unresolved?",
+                                    yes_word="proceed", yes_label="proceed; the implementer and the reviewers are told "
+                                    "they are unresolved", no_label="back to the plan")
+                if confirm.key != "proceed":
+                    scope.edit_log.append({"typed": "ok", "result": "not confirmed: unresolved questions",
+                                           "at": rd.iso(rd.utc_now())})
+                    out("Not approved. Answer them with: answer <text>, or adjust the plan.")
+                    continue
+                scope.edit_log.append({"typed": "ok", "confirmed_unresolved_questions": list(scope.unresolved_questions),
+                                       "at": rd.iso(rd.utc_now())})
+            if ps.profile.workspace is not None and scope.uncertainties:
+                # Property: a material point is never dropped silently. The
+                # planner's assumptions are accepted explicitly, by this ok.
+                out(f"Approving accepts the planner's {len(scope.uncertainties)} stated assumption(s) listed in the plan.")
+                scope.edit_log.append({"typed": "ok", "accepted_assumptions": list(scope.uncertainties),
+                                       "at": rd.iso(rd.utc_now())})
             scope.edit_log.append({"typed": "ok", "at": rd.iso(rd.utc_now())})
             run = finalize(ps, scope, out=out)
             out(f"\nTask scope approved for authorization. Agent session created: {run}")
@@ -1383,6 +1598,19 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
             return None
         if word == "help":
             out(HELP)
+            continue
+        if word == "answer" and ps.profile.workspace is not None:
+            text = tail.strip()
+            open_questions = scope.unresolved_questions or scope.questions
+            if not text or not open_questions:
+                out("usage: answer <text> (answers the planner's open questions)" if open_questions
+                    else "There is no open question to answer.")
+                continue
+            record = _answer(ps, scope, record, open_questions, text, out=out, environ=environ)
+            if record["status"] != "valid":
+                out("The planner could not produce a usable plan from your answer; the previous plan stays shown.")
+                for e in record["errors"][:10]:
+                    out(f"  - {e}")
             continue
         if word == "replan":
             scope.edit_log.append({"typed": answer[:600], "at": rd.iso(rd.utc_now())})
@@ -1395,6 +1623,56 @@ def plan_task(profile_path: Path, request_bytes: bytes, *, ask: Ask, out: Out, e
         message = apply_edit(ps, scope, answer)
         scope.edit_log.append({"typed": answer[:600], "result": message[:300], "at": rd.iso(rd.utc_now())})
         out(message)
+
+
+def _clarify(ps: PlanningSession, scope: Scope, record: dict, *, ask: Ask, out: Out, environ: dict | None):
+    """NEEDS CLARIFICATION (WS-A13). Returns the new planning round record
+    (the planner re-planned with the human's answer), "skipped" (the human
+    skipped; the questions stay UNRESOLVED and are confirmed again at ok), or
+    None (cancelled; nothing was implemented)."""
+    out("\nNEEDS CLARIFICATION -- the planner asks (nothing is implemented until this is settled):")
+    for i, q in enumerate(scope.questions, 1):
+        out(f"  {i}. {q}")
+    while True:
+        raw = ix.ask_line(ask, "\nYour answer, in your own words (or 'skip': the questions stay UNRESOLVED and you confirm them by name at ok, "
+                               "or 'cancel'): ")
+        if raw is None or ix.normalize(raw) == "cancel":
+            cancel(ps, "cancelled at clarification")
+            out("Cancelled. Nothing was implemented.")
+            return None
+        if not raw.strip():
+            out("Nothing entered. Answer the question(s), or type skip or cancel.")
+            continue
+        break
+    stamp = rd.iso(rd.utc_now())
+    if ix.normalize(raw) == "skip":
+        # Not silent: the questions stay UNRESOLVED, are shown in the plan,
+        # must be confirmed again by name at ok, and reach the implementer and
+        # the reviewers as unresolved (WS-A13).
+        for q in scope.questions:
+            if q not in scope.unresolved_questions:
+                scope.unresolved_questions.append(q)
+        scope.edit_log.append({"typed": "skip (clarification)", "unresolved": list(scope.questions), "at": stamp})
+        out("Recorded as UNRESOLVED. They stay in the plan, you confirm them again when you approve it, and the "
+            "implementer and the reviewers are told they are unresolved. Answer later with: answer <text>.")
+        return "skipped"
+    return _answer(ps, scope, record, list(scope.questions), raw.strip(), out=out, environ=environ)
+
+
+def _answer(ps: PlanningSession, scope: Scope, record: dict, questions: list[str], text: str, *, out: Out,
+            environ: dict | None) -> dict:
+    """The human answered the planner's questions: record the answer, resolve
+    those questions, and let the planner plan again with it."""
+    answer = text[:2000]
+    scope.clarifications.append(("Answer to the planner's questions (" + " | ".join(questions))[:400] + "): " + answer)
+    scope.edit_log.append({"typed": "clarification answer", "answer": answer, "questions": list(questions),
+                           "at": rd.iso(rd.utc_now())})
+    scope.unresolved_questions = [q for q in scope.unresolved_questions if q not in questions]
+    out("Recorded. The planner re-plans with your answer...")
+    feedback = ("The human answered your questions. Questions:\n" + "\n".join(f"- {q}" for q in questions)
+                + "\nThe human's answer (authoritative):\n" + answer
+                + "\nRe-check the whole plan against this answer; ask again only if something material is still unclear.")
+    return run_planner(ps, out=out, environ=environ, feedback=feedback, previous=record.get("plan"))
 
 
 def _replan_or_stop(ask: Ask, out: Out) -> str | None:
@@ -1419,6 +1697,7 @@ def _scope_from_record(record: dict) -> Scope:
         objective=a["objective"], acceptance_criteria=list(a["acceptance_criteria"]), approach=list(a["approach"]),
         uncertainties=list(a["uncertainties"]), questions=list(a["questions"]),
         items=[Item(**i) for i in a["items"]], plan_round=record["round"],
+        steps=[dict(st) for st in a.get("steps") or []],
     )
     return scope
 

@@ -57,22 +57,23 @@ from ai_dev_orchestrator.agent.config import (
 )
 from ai_dev_orchestrator.agent.locks import AgentLockBusy, operation_lock
 from ai_dev_orchestrator.agent.session import (
-    BASE_URL_ENV,
     Ask,
     Ctx,
     Out,
-    _endpoint_json,
     _from,
     _refuse,
     _scrub_pi_files,
     _validate_commands,
     account,
-    check_base_url,
+    check_destinations,
+    resolve_routes,
+    route_secrets,
+    destination_check_text,
     interactive_consent,
     load_config_bytes,
-    read_key,
     render_review,
     render_role,
+    role_destination,
     role_plan,
     run_review,
     verify_candidate,
@@ -151,6 +152,51 @@ def _effective(run_dir: Path, review_cfg_bytes: bytes, review_cfg_path: Path | N
     return config, review_cfg
 
 
+def review_config_from_run(run_dir: Path, index: int) -> tuple[bytes, dict]:
+    """R-BETA-1: a review config for ONE required reviewer of the run itself
+    (0 = the first), exactly as the run's frozen config defines it: the same
+    model at the same endpoint, tools and budgets. Nothing is substituted."""
+    import yaml
+
+    from ai_dev_orchestrator.agent.review_team import reviewer_label
+
+    config = _run_config(run_dir)
+    if not 0 <= index < len(config.reviewers) or not config.reviewers[index].required:
+        raise _refuse("usage", f"the run has no required reviewer {index + 1}")
+    role = config.reviewers[index]
+    label = reviewer_label(index, config.role_endpoint_id(role), role.model)
+    body = yaml.safe_dump({"schema": REVIEW_CONFIG_SCHEMA, "reviewer": role.model_dump(mode="json")}, sort_keys=False)
+    header = f"# AIDO-derived review config: required reviewer {label} of this run's frozen config.\n"
+    return (header + body).encode("utf-8"), {"kind": "run_reviewer", "index": index, "label": label}
+
+
+def _required_reviewer_label(run_config, destination: dict) -> str | None:
+    """The run's required reviewer that is exactly this (endpoint, model), if any."""
+    from ai_dev_orchestrator.agent.review_team import reviewer_label
+
+    for i, rv in enumerate(run_config.reviewers):
+        if rv.required and role_destination(run_config, rv) == destination:
+            return reviewer_label(i, destination["endpoint_id"], rv.model)
+    return None
+
+
+def _check_project_endpoint(run_dir: Path, profile_path: Path, plan: dict) -> None:
+    """R-BETA-2, Workspace Mode: endpoints come from the reviewed run. If the
+    project's reviewer now lives elsewhere, the operator who named the project
+    would get another server than the one they expect, so it is refused."""
+    if _run_config(run_dir).workspace is None:
+        return
+    profile, _ = load_agent_config(profile_path)
+    here = role_destination(profile, profile.reviewer)["endpoint"]
+    if here != plan["provider"]["endpoint"]:
+        raise _refuse(
+            "reviewer_endpoint_differs_from_run",
+            f"the project's reviewer is at {here['scheme']}://{here['host']}:{here['port']}{here['base_path']}, but this "
+            "run's frozen endpoint of that name is another server; AIDO does not reroute silently. Use the run's own "
+            "reviewers (agent-do --run-dir, then 'review') or start a new run",
+        )
+
+
 def review_config_from_project(profile_path: Path) -> tuple[bytes, dict]:
     """P1-DAILY-RELIABILITY: a review config holding exactly the reviewer role
     (model, metadata, tools and per-attempt budgets) of a registered project
@@ -193,6 +239,11 @@ def build_review_plan(
     profile = config.commands[config.verification.command]
     original = c.result.get("review") or {}
     advisory = stage != "awaiting_acceptance"
+    # R-BETA-2: the ONE destination this session sends to (role_destination is
+    # what the route is resolved from), never the profile's default provider.
+    run_config = _run_config(run_dir)
+    dest = role_destination(config, config.reviewer)
+    tester_tests = sorted(c.result.get("tester_files") or {})
     return {
         "schema": REVIEW_PLAN_SCHEMA,
         "review_id": review_id,
@@ -217,11 +268,13 @@ def build_review_plan(
         },
         "review_config_sha256": sha256_bytes(review_cfg_bytes),
         "review_config_source": source or {"kind": "file"},
-        "run_reviewer_model": _run_config(run_dir).reviewer.model,
+        "run_reviewer_model": run_config.reviewer.model,
+        **({"completes_required_reviewer": _required_reviewer_label(run_config, dest)} if config.workspace is not None else {}),
         "inherited_from_run_config": {"harness": review_cfg.harness is None, "provider": review_cfg.provider is None},
         "harness": identity.to_json(),
-        "provider": {"kind": config.provider.kind, "endpoint": _endpoint_json(config)},
+        "provider": {"kind": config.provider.kind, "endpoint": dest["endpoint"]},
         "reviewer": {
+            **({"endpoint_id": dest["endpoint_id"]} if config.workspace is not None else {}),
             **role_plan(config.reviewer, identity),
             "tools": config.reviewer.tools,
             "budgets_per_attempt": config.reviewer.budgets.model_dump(),
@@ -229,7 +282,7 @@ def build_review_plan(
         },
         "verification": {
             "command_id": config.verification.command,
-            "argv": [profile.executable, *profile.args],
+            "argv": [profile.executable, *profile.args, *tester_tests],
             "timeout_seconds": profile.timeout_seconds,
             "note": (
                 "Before anything is sent, AIDO rebuilds a fresh copy from the run's baseline plus the candidate "
@@ -261,16 +314,20 @@ def start_review(
     review_config_path: Path | None = None,
     *,
     project_path: Path | None = None,
+    run_reviewer: int | None = None,
     require_run_reviewer: bool = False,
 ) -> Path:
-    """Exactly one of ``review_config_path`` (a review YAML) or
-    ``project_path`` (the reviewer role of a project profile). With
+    """Exactly one of ``review_config_path`` (a review YAML), ``project_path``
+    (the reviewer role of a project profile) or ``run_reviewer`` (the index of
+    a required reviewer of the run itself: the recovery of a missing review). With
     ``require_run_reviewer`` the reviewer model must be the run's own configured
     reviewer: no other model is substituted silently (agent-do's recovery)."""
-    if (review_config_path is None) == (project_path is None):
+    if sum(x is not None for x in (review_config_path, project_path, run_reviewer)) != 1:
         raise _refuse("usage", "pass exactly one of a review config or a project")
     source = None
-    if project_path is not None:
+    if run_reviewer is not None:
+        raw, source = review_config_from_run(run_dir, run_reviewer)
+    elif project_path is not None:
         raw, source = review_config_from_project(project_path)
     else:
         try:
@@ -288,6 +345,8 @@ def start_review(
                     f"{plan['run_reviewer_model']}; AIDO does not substitute a model here. Start the review "
                     "explicitly with agent-review-start --review-config <file> if you want another reviewer",
                 )
+            if project_path is not None:
+                _check_project_endpoint(run_dir, project_path, plan)
             review_dir = run_dir / rd.REVIEWS_DIR / review_id
             review_dir.mkdir(parents=True)
             rd.write_once(review_dir / rd.REVIEW_CONFIG_FILE, raw)
@@ -349,6 +408,16 @@ def _source_lines(plan: dict) -> list[str]:
     src = plan.get("review_config_source") or {}
     if src.get("kind") == "project_profile":
         lines.append(f"  review config: the reviewer role of project profile {src['profile_path']} (sha256 {src['profile_sha256'][:12]})")
+    if src.get("kind") == "run_reviewer":
+        lines.append(f"  review config: required reviewer {src['label']} of the run itself (its frozen config)")
+    if "completes_required_reviewer" in plan:
+        label = plan["completes_required_reviewer"]
+        lines.append(
+            f"  completes the required review of {label}" if label else
+            "  NOTE: this reviewer is NOT one of the run's required reviewers (model and endpoint must both match); its "
+            "review is shown at acceptance but does not complete a missing required review"
+        )
+        return lines
     run_model = plan.get("run_reviewer_model")
     if run_model and run_model != plan["reviewer"]["model"]:
         lines.append(f"  NOTE: this reviewer ({plan['reviewer']['model']}) is NOT the run's configured reviewer ({run_model})")
@@ -380,7 +449,21 @@ def _check_bindings(review_dir: Path, plan: dict) -> tuple:
         raise _from(exc) from None
     if candidate_subject(c) != plan["subject"]:
         raise _refuse("candidate_changed", "the run's candidate is no longer exactly the subject this review was planned for")
+    shown = {"endpoint_id": plan["reviewer"].get("endpoint_id"), "endpoint": plan["provider"]["endpoint"], "model": plan["reviewer"]["model"]}
+    if shown != _bound_destination(config):
+        raise _refuse(
+            "review_destination_mismatch",
+            "the review plan shows another destination than the one its reviewer is routed to; nothing was sent. "
+            "Start a new review",
+        )
     return run_dir, config, c, cfg_bytes
+
+
+def _bound_destination(config) -> dict:
+    """The reviewer's destination as a review plan records it (Controlled Mode
+    has one endpoint and records no endpoint id)."""
+    dest = role_destination(config, config.reviewer)
+    return dest if config.workspace is not None else {**dest, "endpoint_id": None}
 
 
 def approve_review(review_dir: Path, *, ask: Ask, out: Out, environ: dict | None = None) -> str:
@@ -394,8 +477,8 @@ def approve_review(review_dir: Path, *, ask: Ask, out: Out, environ: dict | None
     now = run_stage_now(run_dir, plan)
     if now["run_decided_after_review_plan"]:
         out(f"\nNOTE: the run is now at stage {now['run_stage_at_review_run']!r}. {ADVISORY_AFTER_DECISION_NOTE}")
-    check_base_url(config, env.get(BASE_URL_ENV))
-    out(f"\n[OK] {BASE_URL_ENV} matches the endpoint above (the key is not read here).")
+    check_destinations(config, env, [config.reviewer])
+    out("\n" + destination_check_text(config, [config.reviewer]))
     ep = plan["provider"]["endpoint"]
     fields = interactive_consent(
         ask=ask, out=out, what="this reviewer-only session", models=plan["reviewer"]["model"],
@@ -416,6 +499,7 @@ def approve_review(review_dir: Path, *, ask: Ask, out: Out, environ: dict | None
         "approved_at": rd.iso(rd.utc_now()),
         "source": "interactive",
         "observed_local_account": account(),
+        **({"destination": _bound_destination(config)} if config.workspace is not None else {}),
         **fields,
     }
     if fields["decision"] == "approve":
@@ -449,8 +533,9 @@ def _run_locked(review_dir: Path, *, out: Out, env) -> dict:
     if identity.to_json() != plan["harness"]:
         raise _refuse("harness_changed", "the Pi harness, node or AIDO guard changed since the review plan; start a new review")
     _validate_commands(config)
-    base_url = check_base_url(config, env.get(BASE_URL_ENV))
-    api_key = read_key(env)
+    routes = resolve_routes(config, env, [config.reviewer])
+    route = routes[config.role_endpoint_id(config.reviewer)]
+    base_url, api_key = route.base_url, route.api_key
     rd.write_json_once(
         review_dir / rd.REVIEW_STARTED_FILE,
         {"started_at": rd.iso(rd.utc_now()), "review_plan_sha256": sha256_bytes(plan_bytes)},
@@ -462,7 +547,7 @@ def _run_locked(review_dir: Path, *, out: Out, env) -> dict:
         verified = verify_candidate(
             review_dir, config, "review",
             baseline_root=run_dir / "baseline", manifest=c.manifest, post_images=c.post_images,
-            cwd_kind="fresh_candidate_copy_for_review",
+            cwd_kind="fresh_candidate_copy_for_review", extra_targets=sorted(c.result.get("tester_files") or {}),
         )
     except AgentWorkspaceRefused as exc:
         raise _from(exc) from None
@@ -508,9 +593,10 @@ def _run_locked(review_dir: Path, *, out: Out, env) -> dict:
             agent_root=agent_root,
             session_root=verified["copy_dir"].resolve(),
             guard_path=guard_path,
-            scrub=ph.make_scrubber([api_key, base_url]),
+            scrub=ph.make_scrubber(route_secrets(routes)),
             out=out,
             task_text=c.inputs.task_text,
+            routes=routes,
         )
         try:
             review = run_review(

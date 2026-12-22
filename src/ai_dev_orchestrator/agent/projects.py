@@ -310,8 +310,8 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
     )
     from ai_dev_orchestrator.agent.workspace import (
         AgentWorkspaceRefused,
+        config_scope,
         observe_workspace,
-        resolve_editable,
         tracked_in_create_scope,
         unprotected_create_paths,
     )
@@ -329,7 +329,10 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
     except AgentConfigError as exc:
         return False, [f"[FAIL] {exc}"]
     lines.append(f"[OK]   config {path} ({config.schema_})")
-    if config.planner is not None:
+    if config.planner is not None and config.multi_reviewer:
+        lines.append(f"       planner {config.planner.model} (read-only), implementer {config.implementer.model} -> "
+                     f"reviewers {', '.join(r.model for r in config.reviewers)} (every required reviewer must approve)")
+    elif config.planner is not None:
         lines.append(f"       planner {config.planner.model} (read-only), implementer {config.implementer.model} -> "
                      f"reviewer {config.reviewer.model}"
                      + ("  (PO primary pairing)" if (config.planner.model, config.implementer.model, config.reviewer.model) == PLANNING_PAIRING else "")
@@ -339,9 +342,23 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
                      + ("  (recommended pairing)" if (config.implementer.model, config.reviewer.model) == RECOMMENDED_PAIRING else ""))
     try:
         obs = observe_workspace(config)
-        scope = resolve_editable(obs, list(config.editable_paths), config.protected_paths)
-        lines.append(f"[OK]   repository {obs.root} clean at {obs.head[:12]}, {len(obs.tracked)} tracked files")
-        lines.append(f"[OK]   editable: {len(scope.paths)} file(s) from {', '.join(config.editable_paths)}"
+        scope = config_scope(obs, config)
+        if config.workspace is not None:
+            from ai_dev_orchestrator.agent.workspace_mode import head_label
+
+            lines.append(f"[OK]   workspace {obs.root} at {head_label(obs.head)} (Workspace Mode): {len(obs.tracked)} files in the "
+                         f"snapshot ({len(obs.untracked)} untracked, {len(obs.modified)} with uncommitted changes), "
+                         f"{len(obs.excluded)} excluded, {obs.total_bytes} bytes")
+            by_reason: dict[str, int] = {}
+            for _rel, why in obs.excluded:
+                key = why.split(" (")[0]
+                by_reason[key] = by_reason.get(key, 0) + 1
+            if by_reason:
+                lines.append("       excluded: " + ", ".join(f"{n} {k}" for k, n in sorted(by_reason.items(), key=lambda x: -x[1])))
+        else:
+            lines.append(f"[OK]   repository {obs.root} clean at {obs.head[:12]}, {len(obs.tracked)} tracked files")
+        lines.append(f"[OK]   editable: {len(scope.paths)} file(s) from "
+                     + ("the whole workspace" if config.workspace is not None else ", ".join(config.editable_paths))
                      + (f"; {len(scope.excluded_not_utf8)} non-UTF-8 excluded" if scope.excluded_not_utf8 else "")
                      + (f"; {len(scope.excluded_protected)} protected excluded" if scope.excluded_protected else ""))
         create_paths = unprotected_create_paths(config)
@@ -383,11 +400,33 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
                      + ("" if identity.search_tools else " (no rg/fd: the agent has no grep/find tools)"))
     except ph.HarnessSetupError as exc:
         bad(f"harness: {exc}")
+    team_ids = config.used_endpoint_ids()
+    if config.endpoints or config.multi_reviewer:
+        from ai_dev_orchestrator.agent.endpoints import team_summary
+
+        lines.append("[OK]   role team:")
+        lines += ["     " + line for line in team_summary(config)]
+        for eid in team_ids:
+            if eid == "default":
+                continue
+            name = config.endpoints[eid].api_key_env
+            if name is None:
+                lines.append(f"[OK]   endpoint {eid}: keyless (a fixed non-secret placeholder is sent)")
+            elif name in environ:
+                lines.append(f"[OK]   endpoint {eid}: {name} is set (value not read)")
+            else:
+                bad(f"endpoint {eid}: {name} is not set in this environment")
     ep = config.provider.endpoint
-    lines.append(f"       endpoint authority {ep.scheme}://{ep.host}:{ep.port}{ep.base_path}"
-                 + ("" if ep.scheme == "https" else "  NOT TLS-ENCRYPTED"))
-    base = environ.get(BASE_URL_ENV)
-    if not base:
+    if "default" not in team_ids:
+        lines.append("       (no role uses the default provider endpoint; AIDO_LITELLM_* are not needed)")
+        base = "unused"
+    else:
+        lines.append(f"       endpoint authority {ep.scheme}://{ep.host}:{ep.port}{ep.base_path}"
+                     + ("" if ep.scheme == "https" else "  NOT TLS-ENCRYPTED"))
+        base = environ.get(BASE_URL_ENV)
+    if base == "unused":
+        pass
+    elif not base:
         bad(f"{BASE_URL_ENV} is not set in this environment")
     else:
         try:
@@ -395,10 +434,25 @@ def check_project(path: Path, environ: dict) -> tuple[bool, list[str]]:
             lines.append(f"[OK]   {BASE_URL_ENV} matches the endpoint authority")
         except AgentSessionRefused as exc:
             bad(str(exc))
-    if KEY_ENV in environ:
+    if base == "unused":
+        pass
+    elif KEY_ENV in environ:
         lines.append(f"[OK]   {KEY_ENV} is set (value not read)")
     else:
         bad(f"{KEY_ENV} is not set in this environment")
+    if config.workspace is not None and config.task_scope is None:
+        from ai_dev_orchestrator.agent import workspace_mode as wm
+
+        record, why = wm.check_authorization(path, config)
+        if record is not None:
+            lines.append(f"[OK]   workspace authorization ({record['scope']}) valid until {record['expires_at']}")
+        else:
+            lines.append(f"[INFO] {why} (agent-do asks for one: this task only or persistent)")
+        if config.workspace.confine_commands != "none" and os.name != "nt":
+            ok = False
+            lines.append("[FAIL] workspace.confine_commands needs Windows")
+        lines.append("[INFO] " + wm.execution_note(config))
+        return ok, lines
     if config.planning is not None and config.task_scope is None:
         from ai_dev_orchestrator.agent import planning as pl
 

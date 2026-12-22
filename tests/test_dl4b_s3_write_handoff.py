@@ -1407,7 +1407,10 @@ S3_TAMPERS = {
     "m0 target": "UPDATE authority_observations SET target_sha256 = '" + "9" * 64 + "' WHERE kind = 'm0'",
     "m1 swapped for m0": "UPDATE write_evidence SET m1_observation_id = m0_observation_id",
     "m1 removed": "DELETE FROM authority_observations WHERE kind = 'm1'",
-    "an m2 observation": "INSERT INTO authority_observations SELECT 'ff' || substr(observation_id, 3), ticket_id, "
+    # The forged id must differ from the real (random uuid4) one even when that
+    # one already starts with 'ff' (1 in 256 runs collided on the primary key).
+    "an m2 observation": "INSERT INTO authority_observations SELECT CASE WHEN substr(observation_id, 1, 2) = 'ff' "
+                         "THEN 'ee' ELSE 'ff' END || substr(observation_id, 3), ticket_id, "
                          "'m2', target_sha256, head_oid, git_control_sha256, manifest_sha256, entry_count, "
                          "provenance, observed_at FROM authority_observations WHERE kind = 'm1'",
     "claim shape": "UPDATE execution_claims SET shape = 'review-packet'",

@@ -106,6 +106,27 @@ before doing any work here.
   accepts an explicitly configured `minimax-m3`. It is implemented offline and
   awaits independent review. `SUP-D` is byte-identical, and nothing selects,
   substitutes or fails over between models.
+- **WS-1 implemented Workspace Mode** for the P1 agent session (Product Owner
+  approved amendments WS-A1 to WS-A9 on 2026-12-18; it awaits independent
+  review and is not yet installed). `agent-do --workspace <folder>` develops a
+  folder as it is, dirty tree included, under one workspace authorization.
+  See "What Workspace Mode can and cannot do" below and
+  `docs/WS_1_WORKSPACE_MODE.md`.
+- **WS-A10 to WS-A19 extend Workspace Mode** (uncommitted). WS-A10..A15 were
+  exercised live on 2026-12-19 on a disposable synthetic project
+  (`experiments/ws_live_acceptance/`); no real business repository has been
+  used. The PO approved WS-A10..A13 on 2026-12-18:
+  named endpoints with a combined model catalog, a `model@endpoint` team per
+  role, multiple reviewers with an all-required gate, and planner
+  clarification. On 2026-12-19 the PO approved WS-A14 (multi-step execution) and
+  WS-A15 (review recovery and resume) against their contract text in
+  `docs/AIDO_PRODUCT_DELIVERY_PLAN.md`. On 2026-12-21 the PO approved the
+  intended direction of WS-A16 (optional Tester), WS-A17 (command write
+  protection), WS-A18 (whole-computer READ) and WS-A19 (ordinary folders),
+  subject to their contract text and implementation matching the product
+  target. In the live acceptance, Claude Code acted as the operator; its
+  accept/reject decisions are not the PO's product acceptance, which is still
+  open. See "Workspace Mode extensions" below.
 - **The first controlled write → verify → supervised review → human path now
   exists.** **L2 as originally defined is still NOT complete**: there is no
   **autonomous** model-backed implementer, no automatic fixer, no branch
@@ -128,6 +149,10 @@ ALPHA-2B-T1    One Human-Supervised Correction Round IMPLEMENTED (awaiting revie
 P0-UX1-T1      Interactive Human Approval (D-2′)    ACCEPTED (offline scope)
 P0-RECOVERY-T2 Optional Plain-Text Reply Envelope   IMPLEMENTED (awaiting review)
 P0-MODEL-1     SUP-M3 Candidate + M3 Reviewer Choice IMPLEMENTED (awaiting review)
+WS-1           Workspace Mode (agent session)       IMPLEMENTED, WS-A1..A9 approved (awaiting review)
+WS-A10..A13    Endpoints, teams, reviewers, clarify IMPLEMENTED, approved, live-exercised (awaiting review)
+WS-A14..A15    Multi-step, review recovery, resume  IMPLEMENTED, approved, live-exercised (awaiting review)
+WS-A16..A19    Tester, confinement, whole-computer read, folders  IMPLEMENTED, direction approved (awaiting review)
 → bounded write → verify → supervised review → human
 ```
 
@@ -875,6 +900,222 @@ decision; an AIDO-performed restore; a correction from anything other than
 recorded evidence; structured output or a token budget for the correction
 request; or a correction for any other result than the two eligible ones.
 
+### What Workspace Mode can and cannot do (WS-1)
+
+See `docs/WS_1_WORKSPACE_MODE.md`. The PO approved amendments WS-A1 to WS-A9
+on 2026-12-18. Workspace Mode is a `workspace:` block in a schema v3 planning
+profile. It switches what the agent session's workspace is and how the session
+is authorized; the planner, implementer, AIDO verification, bounded
+correction, independent review, final human decision and recovery are the
+released ones. Controlled Mode (every profile without `workspace:`) is
+unchanged.
+
+- **The snapshot is the working tree as it is (WS-A1, WS-A4).**
+  - It holds the tracked files with their uncommitted changes, plus the
+    untracked files Git does not ignore.
+  - It is built from the existing read-only `ls_files_stage` and
+    `status_porcelain` operations, after the same configuration and index
+    gates. **No Git operation was added.**
+  - Always excluded: `.git`, environments, caches, credential files and
+    directories, local databases, symlinks, junctions, and anything under a
+    reparse point. The profile's `workspace.exclude` patterns are excluded too.
+  - Excluded files are never copied, so no model can read them.
+- **Apply binds each file, not the tree (WS-A1).**
+  - A modified file is written only if it still has its snapshot bytes.
+  - A new file is created only where nothing exists, and never inside an
+    existing directory the snapshot left out.
+  - HEAD may move and the tree need not be clean. Never add a clean-tree or
+    HEAD requirement back for this mode, and never overwrite a file whose
+    bytes moved.
+- **The scope is the whole workspace (WS-A2).**
+  - Any UTF-8 snapshot file may be changed and new files created anywhere,
+    except protected paths, `.git`, excluded names and unsnapshotted
+    directories. A violation fails the session closed.
+  - The plan guides; there are no run-time scope-expansion decisions.
+  - A plan must name at least one verification target (WS-A9).
+- **One workspace authorization (WS-A3).**
+  - It is valid for one task (12 hours) or persistent (90 days), and is
+    revocable. Its subject is the canonical root, the endpoint, transport TLS,
+    the model set, the exclusion version, the exclude patterns and the
+    protected paths. Any change makes it stale.
+  - Plaintext http needs its own separate yes.
+  - Under it, planning and the session approval are recorded without a
+    prompt. The approval says it came from the authorization, and the run
+    re-checks it before reading the credential.
+  - The plan `ok` and the final accept stay human decisions. It never grants
+    other destinations, network access, Git writes, deployment or production
+    access.
+- **The project interpreter may live in an always-excluded environment
+  directory of the workspace (WS-A5)**: `.venv/`, `venv/`, `.tox/`, `.nox/`.
+  - For AIDO's own verification, 5F2D's requirement 4 is not applied to these
+    directories in this mode; requirements 1-3 are.
+  - Do not change `validate_verification_executable` itself.
+- **Guard v6 (WS-A6), now v7 (WS-A18)**:
+  - v7 adds only the optional `external_read` rules; without them every v6
+    policy decides exactly as before
+  - a root create entry `""`
+  - `create_excluded_dir_names`, `create_excluded_name_globs` and
+    `create_excluded_dir_prefixes`
+  - every v5 policy decides exactly as before. AIDO's own scope check remains
+    the authority.
+- **CLI (WS-A7, WS-A8).**
+  - `agent-do --workspace <folder>`, with `--python` on first use.
+  - `agent-workspace` covers `--setup`, `--init` (with `--exclude` and
+    `--mandatory-test`), `--check`, `--authorize` and `--revoke`. It is
+    offline: no model call and no workspace write.
+  - Machine defaults and per-workspace profiles, runs and authorizations
+    live under `%LOCALAPPDATA%\AIDO\`.
+  - The endpoint authority is copied from an operator-written project or
+    typed, never derived from the environment.
+
+> **Not a sandbox. File tools are confined; executed code is not, unless
+> the profile opts into WS-A17, and even then only its WRITES to ordinary
+> files are refused.**
+>
+> - **Model file tools** (read/ls/grep/find/edit/write) are confined to AIDO's
+>   copy by the guard, and there is no shell. The guard is a policy inside the
+>   Pi process, running as the operator's account. It is not an OS boundary.
+> - **Code that runs as a process is not confined.** That is the
+>   implementer's `aido_run_command` and AIDO's step, integration and
+>   post-apply verification. They run the project's code and the code the
+>   implementer just wrote, as the operator's account, with a minimal
+>   environment and no credentials. Nothing stops that code from reading
+>   outside the workspace, writing where the account can, using the network or
+>   leaving processes behind.
+> - It runs **before** any review, and after acceptance it runs again in the
+>   real folder.
+>
+> **WS-A17 (`workspace.confine_commands: low_integrity`, opt-in)** runs every
+> workspace command at Windows Low integrity in a kill-on-close job. It is
+> **integrity-level write protection, not strict directory isolation**: Windows
+> refuses writes to objects labelled Medium or higher, which ordinary files are
+> by default. Low-writable places outside the workspace stay writable
+> (`AppData\LocalLow`, folders labelled Low, FAT/exFAT volumes). Every process
+> it started ends with it. **Reads and network access are not restricted.** Say
+> exactly that. AIDO never relabels the user's folder.
+>
+> Never claim more, and never write that it refuses every write outside the
+> workspace. Strict folder isolation (AppContainer, a separate low-privilege
+> account, Windows Sandbox) and whole-computer WRITE access are **unfinished
+> capabilities**, not implemented. See `docs/WS_1_WORKSPACE_MODE.md` section 3.
+
+#### Workspace Mode extensions (WS-A10 to WS-A19)
+
+See `docs/AIDO_PRODUCT_DELIVERY_PLAN.md` section 2. All of them exist only in
+Workspace Mode. A single-endpoint, single-reviewer, single-step Workspace Mode
+profile keeps the WS-1 layout and behaviour.
+
+- **Endpoints and catalog (WS-A10).** `endpoints.<id>` holds a structured
+  authority plus `api_key_env`, the NAME of the key's variable; no URL string
+  or key is stored. `agent-endpoints` keeps the machine registry and runs
+  discovery: one `GET <base>/models` per endpoint, with that endpoint's own key
+  and no project content, no redirects, no environment proxy. This is a
+  network call that is not inference. A keyless endpoint gets the placeholder
+  `no_api_key`, which is never authentication.
+- **Role team (WS-A11).** Each role names `model@endpoint`, and the identity
+  is the pair. Each Pi process gets only its own role's base URL and key. The
+  authorization subject binds every destination and the reviewer list, so any
+  team change makes it stale. Nothing ever switches endpoints or models on
+  error.
+- **Multiple reviewers (WS-A12).** This is the one exception to "no second
+  reviewer, no consensus", and only in Workspace Mode.
+  - `additional_reviewers` allows up to 3 more reviewers, each required (the
+    default) or advisory.
+  - Each reviews the same verified copy independently, with the released
+    prompt, attempts and strict parser.
+  - Amended 2026-12-21: a reply that is, as a whole, ONE Markdown JSON fence is
+    unwrapped before the unchanged strict parser
+    (`review_team.review_reply_text`), and the attempt records
+    `reply_envelope`. Workspace Mode only. Never extract JSON from prose, and
+    never repair, complete or merge a reply. The 5F2E reviewer and Controlled
+    Mode still reject a fenced reply.
+  - AIDO merges findings deterministically: only exact equivalents merge, the
+    highest severity is kept, and everyone who raised a finding is listed.
+  - The gate passes only when every required reviewer returns a valid
+    `approve`. A missing, stalled or invalid required review is `incomplete`,
+    never approval.
+  - Acceptance (R-BETA-1): an incomplete team review is evidence only. Every
+    required (endpoint, model) needs a valid review of the exact candidate
+    (`review_team.completeness`). Otherwise only `review` (the missing
+    reviewers) or the labelled, separately confirmed
+    `accept-incomplete-review` is offered. Never count incomplete evidence as a
+    review.
+- **Clarification (WS-A13).** The planner's questions block implementation.
+  The human's answer goes back to the planner, which re-plans (at most 5
+  rounds). A skipped question never disappears: it stays UNRESOLVED in the
+  plan, is confirmed again by name at `ok`, and is carried to the implementer
+  and the reviewers as unresolved.
+- **Multi-step (WS-A14).**
+  - The planner may add 2 to 8 ordered `steps`. The human approves them once
+    with the plan, or chooses `steps off`. They are frozen as `task_steps`,
+    each with a fixed verification argv.
+  - Each step runs the released round loop with its own budget. **A step
+    advances only when every required reviewer approved that step's verified
+    candidate.** Any other ending stops the run.
+  - The last step's reviewers receive the COMPLETE task diff, every step
+    combined against the original snapshot, so the final approval covers the
+    cumulative change. Do not narrow it back to the last increment.
+  - After the last step AIDO verifies the combined candidate with the task's
+    verification (integration). One final human decision follows. The apply is
+    unchanged.
+  - There is no automatic re-planning.
+- **Review recovery and resume (WS-A15).**
+  - When a required reviewer fails, times out or returns unusable output, the
+    human may run **only those reviewers** again on the same verified candidate
+    (at most twice per review). Valid reviews are kept and never repeated.
+    **AIDO never retries on its own**: a timed-out request may still be running
+    on the model server.
+  - A multi-step run whose review stays incomplete pauses. It writes no result
+    record, and its stage stays `run_incomplete`.
+  - Every Workspace Mode run records write-once checkpoints of each verified
+    candidate and each reviewer result. `agent-do --run-dir` or `agent-run`
+    resumes a paused or interrupted run at its actual stage: approved steps
+    are kept, and a checkpointed candidate is verified again before its
+    missing reviews run.
+  - A reviewer-only session has exactly one destination (R-BETA-2): shown,
+    consented to, frozen, recorded and used from
+    `session.role_destination`. Never show `provider.endpoint` for a role that
+    names another endpoint.
+  - A resume re-checks the workspace authorization, the harness and the
+    baseline before it reads any credential. Controlled Mode runs still cannot
+    resume.
+  - The last step's reviewers receive the COMPLETE task diff (see WS-A14).
+- **Optional Tester (WS-A16).** `tester: model@endpoint`, pytest projects
+  only. Before each implementation it may only CREATE new test files under the
+  test prefixes (guard plus an AIDO re-check of the whole copy). AIDO runs them
+  first and records the result, adds them to every later verification, and
+  stops the run if the implementer changes them. The protection covers the
+  whole task (R-BETA-3): earlier steps' tests keep their original digests
+  through later steps, corrections, resume, integration and acceptance. Absent: no model call.
+- **Command confinement (WS-A17).** Opt-in, above. The launcher is
+  `ai_dev_orchestrator.agent.lowil`; labels are verified before anything runs.
+- **Whole-computer READ (WS-A18).** Opt-in `workspace.access:
+  whole_computer_read`, separately typed `whole-computer` at authorization.
+  Only `read`/`ls` outside the workspace; the snapshot exclusions, credential
+  stores, browser profiles and AIDO's home are refused. Never writes outside.
+- **Ordinary folders (WS-A19).** `workspace.vcs: none`: a filesystem-walk
+  snapshot with the same exclusions, no Git command, per-file apply pins.
+
+Do **not** add any of the following without an explicit, separate prompt:
+Git writes of any kind; deletion or rename of workspace files; a shell for any
+role; transmission to any destination other than the
+authorized endpoints; automatic acceptance; or weakening the exclusions, the
+per-file apply binding or the authorization subject. For the extensions, also
+not:
+- an automatic reviewer retry, or any retry after a stall;
+- a fallback or substitute reviewer or endpoint;
+- reusing a review for changed bytes;
+- more than 8 steps or an unbounded loop;
+- automatic re-planning of later steps;
+- Tester writes to production code or to existing tests;
+- whole-computer WRITE access, or a claim that confinement is directory
+  isolation or restricts reads or network access.
+
+**This repository is public.** Never commit live evidence, real endpoints or
+notes about a business repository's sensitive content. Live evidence stays in
+the Git-ignored `experiments/ws_live_acceptance/evidence/` and `work/`, and
+operator notes in the Git-ignored `operator-local/`.
+
 ## Role split
 
 - **ChatGPT** = architect / planner / reviewer / prompt writer.
@@ -914,7 +1155,8 @@ prompt explicitly asks:
   (ALPHA-P1B). Two *providers* is not two *reviewers*: exactly one
   project-configured model reviews, over exactly one project-configured backend.
   There is **no fixer**, no review/fix loop (except ALPHA-2B-T1's one
-  human-initiated correction round), no second reviewer, no consensus, no
+  human-initiated correction round), no second reviewer, no consensus (except
+  Workspace Mode's WS-A12 reviewer team, above), no
   fallback model, no provider failover, and no **autonomous** model-backed
   implementer. A reviewer verdict is advisory and ends
   at a human. The only application-level second model call **within one
@@ -932,7 +1174,12 @@ Real model calls exist only behind the four explicitly gated commands
 (`real-llm-smoke-test`, `generate-model-plan`, `l2-review-approved-file-edit`,
 `l2-supervised-implementer-run`). `task-continue` (ALPHA-2A-T1) reaches the last
 two only through their own extracted runners, with the same flags typed by a
-human; `task-approve` (P0-UX1) calls no model and executes nothing; nothing
+human; `task-approve` (P0-UX1) calls no model and executes nothing. The
+P1 agent session's model calls run through `agent-run` / `agent-do` /
+`agent-plan` behind `--transmit-approved-source --real-agent`; WS-1's
+`agent-workspace` and WS-A11's `agent-team` call no model. WS-A10's
+`agent-endpoints --refresh`/`--test` sends one model-list request per endpoint
+(discovery, no inference, no project content). Nothing
 else may call a model, and no model output may ever select a path, a
 command, an executable, or a file to change.
 

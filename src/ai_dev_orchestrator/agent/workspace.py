@@ -60,10 +60,18 @@ def is_inside(candidate: str, root: str) -> bool:
 
 @dataclass(frozen=True)
 class WorkspaceObservation:
+    """``tracked``: the files a session copies (the tracked files of a clean
+    repository; in WS-1 Workspace Mode every snapshot file, tracked or not)."""
+
     root: str
     git_executable: str
     head: str
     tracked: tuple[str, ...]
+    mode: str = "controlled"
+    untracked: tuple[str, ...] = ()
+    modified: tuple[str, ...] = ()
+    excluded: tuple[tuple[str, str], ...] = ()
+    total_bytes: int = 0
 
 
 def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
@@ -72,7 +80,15 @@ def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
     The accepted 5F2C read-only gates run in their one safe order: worktree
     root and HEAD, configuration gate, then the index (listed once here, then
     proven simple), then whole-tree cleanliness. Editable entries are resolved
-    separately (:func:`resolve_editable`)."""
+    separately (:func:`resolve_editable`).
+
+    WS-1: a Workspace Mode config is observed by
+    :func:`ai_dev_orchestrator.agent.workspace_mode.observe_workspace_mode`
+    instead (the working tree as it is; no clean-tree gate)."""
+    if getattr(config, "workspace", None) is not None:
+        from ai_dev_orchestrator.agent.workspace_mode import observe_workspace_mode
+
+        return observe_workspace_mode(config)
     from ai_dev_orchestrator.file_editing.writer import (
         WorkspaceWriteRefusedError,
         _prove_clean_worktree,
@@ -140,7 +156,11 @@ def observe_workspace(config: AgentSessionConfig) -> WorkspaceObservation:
 
 
 def under(rel: str, entry: str) -> bool:
-    """Whether repo-relative ``rel`` is named by a scope ``entry`` (``dir/`` or exact)."""
+    """Whether repo-relative ``rel`` is named by a scope ``entry`` (``dir/`` or
+    exact). The entry ``""`` (WS-1 Workspace Mode only, never from a config
+    file) names the whole workspace."""
+    if entry == "":
+        return True
     return rel.startswith(entry) if entry.endswith("/") else rel == entry
 
 
@@ -226,6 +246,41 @@ def resolve_editable(obs: WorkspaceObservation, scope: list[str], protected: Ite
     return EditableScope(tuple(chosen), baseline, tuple(sorted(excluded)), tuple(sorted(locked)))
 
 
+def workspace_scope(obs: WorkspaceObservation, protected: Iterable[str] = ()) -> EditableScope:
+    """WS-1: every snapshot file is editable, except protected files (listed)
+    and files that are not UTF-8 text (listed; binary files can be read and
+    are copied, but a change to one is a scope violation)."""
+    chosen: list[str] = []
+    excluded: list[str] = []
+    locked: list[str] = []
+    baseline = {}
+    for rel in obs.tracked:
+        if is_protected(rel, protected):
+            locked.append(rel)
+            continue
+        try:
+            data = Path(obs.root, *rel.split("/")).read_bytes()
+        except OSError as exc:
+            raise AgentWorkspaceRefused(
+                "workspace_file_unreadable",
+                f"{rel} cannot be read ({type(exc).__name__}; locked by another program?); close it or exclude it "
+                "with workspace.exclude",
+            ) from None
+        if _is_utf8(data):
+            chosen.append(rel)
+            baseline[rel] = {"sha256": sha256_bytes(data), "size": len(data)}
+        else:
+            excluded.append(rel)
+    return EditableScope(tuple(chosen), baseline, tuple(excluded), tuple(locked))
+
+
+def config_scope(obs: WorkspaceObservation, config: AgentSessionConfig) -> EditableScope:
+    """The editable files a config authorizes at this observation."""
+    if config.workspace is not None:
+        return workspace_scope(obs, config.protected_paths)
+    return resolve_editable(obs, list(config.editable_paths), config.protected_paths)
+
+
 def _is_utf8(data: bytes) -> bool:
     try:
         data.decode("utf-8")
@@ -247,7 +302,11 @@ def copy_tracked_files(obs: WorkspaceObservation, destinations: list[Path]) -> d
     """Copy every tracked file into each destination; return the manifest."""
     manifest: dict[str, dict] = {}
     for rel in obs.tracked:
-        data = Path(obs.root, rel).read_bytes()
+        source = Path(obs.root, *rel.split("/"))
+        if source.is_symlink():
+            # WS-1: never follow a link that appeared after the observation.
+            raise AgentWorkspaceRefused("workspace_changed_during_copy", f"{rel} became a symbolic link while it was copied")
+        data = source.read_bytes()
         manifest[rel] = {"sha256": sha256_bytes(data), "size": len(data)}
         for dest in destinations:
             target = dest.joinpath(*rel.split("/"))
@@ -333,6 +392,7 @@ def detect_changes(
     max_created_files: int = 0,
     max_created_file_bytes: int = 0,
     protected: Iterable[str] = (),
+    create_check=None,
 ) -> ChangeSet:
     """Compare the session copy with the baseline manifest.
 
@@ -392,6 +452,12 @@ def detect_changes(
                 agent_digest = written.get(_fold(rel))
                 if agent_digest is not None and is_protected(rel, protected):
                     result.scope_violations.append({"path": rel, "kind": "created_in_protected_path"})
+                    continue
+                # WS-1: never .git, never an excluded (credential, database,
+                # environment, cache) name, wherever it is created.
+                forbidden = create_check(rel) if (create_check is not None and agent_digest is not None) else None
+                if forbidden is not None:
+                    result.scope_violations.append({"path": rel, "kind": forbidden})
                     continue
                 if agent_digest != sha256_bytes(data):
                     result.generated_in_create_scope.append(rel)
@@ -556,7 +622,7 @@ class ApplyResult:
     created_dirs: list[str] = field(default_factory=list)
 
 
-def _check_create_target(root: str, rel: str, tracked_folded: set[str]) -> None:
+def _check_create_target(root: str, rel: str, tracked_folded: set[str], snapshot_files=None) -> None:
     """A new file may only be created where nothing exists, under real
     (non-reparse) directories inside the repository. Never an overwrite."""
     if _fold(rel) in tracked_folded:
@@ -583,6 +649,10 @@ def _check_create_target(root: str, rel: str, tracked_folded: set[str]) -> None:
         raise AgentWorkspaceRefused(
             "create_parent_unsafe", f"the directory for {rel} is not a plain directory inside the repository; nothing applied"
         )
+    if snapshot_files is not None:
+        from ai_dev_orchestrator.agent.workspace_mode import check_create_location
+
+        check_create_location(root, rel, snapshot_files)
 
 
 def apply_accepted_changes(
@@ -606,7 +676,11 @@ def apply_accepted_changes(
     from ai_dev_orchestrator.workspace import parse_status_porcelain, run_fixed_git_operation
 
     obs = observe_workspace(config)
-    if obs.head != bound_head:
+    workspace_mode = config.workspace is not None
+    # WS-1: in Workspace Mode the tree need not be clean and HEAD may have
+    # moved (the human may commit meanwhile); every modified file is pinned to
+    # its snapshot bytes instead, and every created file to "nothing there".
+    if not workspace_mode and obs.head != bound_head:
         raise AgentWorkspaceRefused("head_moved", "the repository HEAD is no longer the bound HEAD; nothing applied")
     tracked_folded = {_fold(p) for p in obs.tracked}
     modifies: dict[str, bytes] = {}
@@ -618,11 +692,15 @@ def apply_accepted_changes(
                 "post_image_mismatch", f"the accepted post-image of {change.path} does not match; nothing applied"
             )
         if change.kind == "create":
-            _check_create_target(obs.root, change.path, tracked_folded)
+            _check_create_target(obs.root, change.path, tracked_folded, obs.tracked if workspace_mode else None)
             creates[change.path] = post
             continue
         if change.path not in obs.tracked:
-            raise AgentWorkspaceRefused("pre_image_mismatch", f"{change.path} is no longer a tracked file; nothing applied")
+            raise AgentWorkspaceRefused(
+                "pre_image_mismatch",
+                f"{change.path} is no longer " + ("part of the workspace snapshot" if workspace_mode else "a tracked file")
+                + "; nothing applied",
+            )
         current = Path(obs.root, change.path).read_bytes()
         if sha256_bytes(current) != change.pre_sha256:
             raise AgentWorkspaceRefused(
@@ -679,6 +757,8 @@ def apply_accepted_changes(
         return ApplyResult(
             applied, f"write failed after {len(applied)} file(s): {type(exc).__name__}", [], leftover, created_dirs
         )
+    if workspace_mode and config.workspace.vcs == "none":
+        return ApplyResult(applied, None, [], [], created_dirs)  # an ordinary folder: no Git status
     status = parse_status_porcelain(
         run_fixed_git_operation("status_porcelain", git_executable=obs.git_executable, workspace_root=obs.root).stdout
     )
@@ -693,6 +773,8 @@ def repository_status(config: AgentSessionConfig) -> list[str]:
         run_fixed_git_operation,
     )
 
+    if config.workspace is not None and config.workspace.vcs == "none":
+        return []  # an ordinary folder has no Git status
     root = os.path.realpath(config.workspace_path)
     git = resolve_git_executable(workspace_root=root)
     return list(

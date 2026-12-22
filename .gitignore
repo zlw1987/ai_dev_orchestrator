@@ -18,3 +18,5 @@ experiment_config.json
 *.egg-info/
 build/
 dist/
+# Operator notes that must never reach this public repository
+operator-local/

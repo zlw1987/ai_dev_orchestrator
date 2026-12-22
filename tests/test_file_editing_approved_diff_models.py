@@ -1570,6 +1570,16 @@ EXPECTED_COMMANDS = [
     # grants or revokes the project-level planning consent. No Git write.
     "agent-plan",
     "agent-planning-consent",
+    # WS-1 Workspace Mode. agent-workspace writes the machine defaults, creates or
+    # checks a workspace profile, and grants or revokes the workspace authorization;
+    # it calls no model and writes no workspace file. No Git write.
+    "agent-workspace",
+    # WS-A10/A11: agent-endpoints keeps the model endpoint registry and asks an
+    # endpoint for its model list (GET /models: its own key, no project content);
+    # agent-team sets which model@endpoint plays each role. No model call, no
+    # workspace write, no Git write.
+    "agent-endpoints",
+    "agent-team",
 ]
 
 

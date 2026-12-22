@@ -3,6 +3,10 @@
 > **This document is planning only. It is not an implementation and describes no
 > shipped behavior.** It records intent and roadmap for future phases.
 
+## Product direction update — 2026-12-18 (prospective)
+
+The Product Owner's current destination is the [workspace-native multi-model coding agent product target](AIDO_PRODUCT_TARGET.md). It supersedes earlier *future product sequencing* wherever the two differ: multiple endpoints and a combined model catalog, independently configurable roles and multiple reviewers, persistent project/folder trust, planner clarification, bounded per-step correction and nested multi-step execution. Daily use must not depend on GitHub issues, manual copies, per-task YAML, external AI help or per-file scope approvals. The released `2cab225` controlled agent stays supported. Existing contractual authorizations and historical qualification evidence are unchanged until a recorded amendment is approved. Sections below preserve the original plan and its historical phase notes; they do not describe the current shipped status.
+
 ## 1. Project purpose
 
 A **controlled** AI software development pipeline orchestrator. It is designed to

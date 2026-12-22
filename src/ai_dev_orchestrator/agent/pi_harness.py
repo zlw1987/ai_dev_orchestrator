@@ -154,6 +154,10 @@ def tools_for(role: str, identity: HarnessIdentity, *, reviewer_tools: str = "re
         if commands:
             tools.append(COMMAND_TOOL)
         return tools
+    if role == "tester":
+        # WS-A16: read the code, create new test files (the guard allows writes
+        # only of NEW files under the test prefixes); no edit, no commands.
+        return list(READ_ONLY_TOOLS_BASE) + (list(SEARCH_TOOLS) if identity.search_tools else []) + ["write"]
     if reviewer_tools == "none":
         return []
     tools = list(READ_ONLY_TOOLS_BASE)
@@ -279,6 +283,31 @@ def prepare_agent_dir(agent_dir: Path, *, base_url: str, role: ModelRole, config
             shutil.copy2(Path(config.harness.tools_bin_dir, name), bin_dir / name)
 
 
+def _workspace_create_rules(config: AgentSessionConfig, blocked_dirs: list[str] | None = None) -> dict:
+    """WS-1 (guard v6): what the guard refuses to create in Workspace Mode. The
+    authority stays AIDO's own scope check (workspace_mode.create_violation);
+    the profile's own exclude patterns are enforced there, the built-in names
+    here as well, so the agent learns at once."""
+    from ai_dev_orchestrator.agent.workspace_mode import (
+        ALLOWED_TEMPLATE_SUFFIXES,
+        EXCLUDED_DIR_NAMES,
+        EXCLUDED_NAME_PATTERNS,
+    )
+
+    return {
+        "create_excluded_dir_names": sorted(EXCLUDED_DIR_NAMES),
+        "create_excluded_name_globs": [p for p, _ in EXCLUDED_NAME_PATTERNS],
+        "create_allowed_template_suffixes": list(ALLOWED_TEMPLATE_SUFFIXES),
+        "create_excluded_dir_prefixes": list(blocked_dirs or []),
+    }
+
+
+def _external_read(config) -> dict | None:
+    from ai_dev_orchestrator.agent.workspace_mode import external_read_policy
+
+    return external_read_policy(config)
+
+
 def build_guard_policy(
     *,
     role: str,
@@ -291,6 +320,8 @@ def build_guard_policy(
     commands: bool,
     create_paths: list[str] | None = None,
     create_protected_paths: list[str] | None = None,
+    create_blocked_dirs: list[str] | None = None,
+    confine_tmp: Path | None = None,
 ) -> dict:
     from ai_dev_orchestrator.verification.runner import (
         FORBIDDEN_ENV_NAME_FRAGMENTS,
@@ -303,8 +334,13 @@ def build_guard_policy(
     profiles = {}
     if commands:
         for cid, p in config.commands.items():
+            argv = [p.executable, *p.args]
+            if confine_tmp is not None:
+                from ai_dev_orchestrator.agent import confine as cf
+
+                argv = cf.wrap(argv, confine_tmp)  # WS-A17: agent arguments still go after the project's own
             profiles[cid] = {
-                "argv": [p.executable, *p.args],
+                "argv": argv,
                 "timeout_seconds": p.timeout_seconds,
                 "max_output_bytes": p.max_output_bytes,
                 "description": p.description,
@@ -312,15 +348,18 @@ def build_guard_policy(
             if p.parameters is not None:
                 profiles[cid]["parameters"] = p.parameters.model_dump(mode="json")
     implementer = role == "implementer"
+    writer = implementer or role == "tester"  # WS-A16: the tester only creates (editable_paths stays empty)
     return {
         "schema": POLICY_SCHEMA,
         "role": role,
         "workspace_root": str(workspace_root),
         "allowed_tools": allowed_tools,
         "editable_paths": editable if implementer else [],
-        "create_paths": list(create_paths or []) if implementer else [],
-        "create_protected_paths": list(create_protected_paths or []) if implementer else [],
+        "create_paths": list(create_paths or []) if writer else [],
+        "create_protected_paths": list(create_protected_paths or []) if writer else [],
+        **(_workspace_create_rules(config, create_blocked_dirs) if writer and config.workspace is not None else {}),
         "commands": profiles,
+        **({"external_read": _external_read(config)} if _external_read(config) else {}),
         "child_env_names": child_env_names,
         "max_tool_calls": budgets.max_tool_calls,
         "max_command_runs": budgets.max_command_runs if commands else 0,

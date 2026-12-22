@@ -75,6 +75,10 @@
 | Live activity | **None** |
 | Authorizes | **Nothing** |
 
+## Product direction update — 2026-12-18 (prospective)
+
+Read [AIDO_PRODUCT_TARGET.md](AIDO_PRODUCT_TARGET.md) as the current product destination and delivery priority. The four independent axes, deterministic transitions, test authority, nested loops (§16), optional Tester (§18) and defect routing (§19) remain useful architectural foundations. For the proposed Workspace Mode, the target adds a multi-endpoint model registry, folder/project trust, planner clarification and multiple independently configured reviewers with candidate-bound all-required-reviewer acceptance. The single-reviewer/no-fallback language in §19.4 and the older phase sequencing continue to describe the historical controlled mode; they are not a prohibition on the new prospective mode. No existing approval or qualification is widened by this note: the relevant policy amendment must be approved before activation. Deliver a working daily-use vertical slice ahead of optional infrastructure and advanced qualification work.
+
 ## 0. Why this document exists, and what it is canonical for
 
 AIDO is about to attempt its first **live semantic implementer qualification**

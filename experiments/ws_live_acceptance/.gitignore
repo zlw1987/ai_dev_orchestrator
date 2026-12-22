@@ -1,0 +1,4 @@
+# Original live evidence names the internal endpoint: keep it local, never commit it.
+work/
+evidence/
+package/

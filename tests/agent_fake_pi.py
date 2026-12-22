@@ -24,6 +24,8 @@ Each invocation consumes the next step for its role (counted in
     generate:    {relative path: text}       written WITHOUT an audit record
                  (a file a command generated, or changed after a write;
                  applied after ``writes`` and ``failed_writes``)
+    deletes:     [relative path, ...]        removed WITHOUT an audit record (as a
+                 command could; the file tools cannot delete), applied last
     final_text:  last assistant message text
     stop:        last assistant stopReason (default "stop")
     sleep:       seconds to sleep before emitting anything (stall simulation)
@@ -75,6 +77,8 @@ def main() -> int:
             "argv": args,
             "env_names": sorted(os.environ),
             "key_value_matches": os.environ.get("AIDO_LITELLM_API_KEY") == "test-key-123456",
+            # WS-A10/A11 tests: which (test) key this role's process received.
+            "key_value": os.environ.get("AIDO_LITELLM_API_KEY"),
             "stdin": stdin_text,
             "models_json": (agent_dir / "models.json").read_text(encoding="utf-8"),
             "settings_json": (agent_dir / "settings.json").read_text(encoding="utf-8"),
@@ -155,6 +159,8 @@ def main() -> int:
         target = Path(os.getcwd(), *rel.split("/"))
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8", newline="")
+    for rel in step.get("deletes") or []:
+        Path(os.getcwd(), *rel.split("/")).unlink()
     if step.get("terminate"):
         write_audit({"seq": 2, "event": "tool_call", "decision": "blocked", "terminate": True, "reason": "budget"})
     message = {

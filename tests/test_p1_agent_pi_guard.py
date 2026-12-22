@@ -216,7 +216,7 @@ def test_ga1_descriptions_state_min_args_like_aido_and_refusals_are_unchanged(ws
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
     got = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert got["version"] == "aido-pi-guard.v5"
+    assert got["version"] == "aido-pi-guard.v7"  # v7 (WS-A18) adds optional whole-computer read; v5/v6 decisions unchanged
 
     # Enforcement: exactly v4's decisions (only the refusal wording changed).
     d = got["decisions"]

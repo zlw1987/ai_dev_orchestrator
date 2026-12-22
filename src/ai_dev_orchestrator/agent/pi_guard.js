@@ -31,6 +31,14 @@
 //     and its refusals say "target", not "test target", since a module-id
 //     command need not be a test. Wording only: what is allowed or refused is
 //     exactly v4's;
+//   * (v6, WS-1 Workspace Mode) accepts the create-scope entry "" as the whole
+//     workspace, and refuses creating anything under a directory named in the
+//     policy's `create_excluded_dir_names` (always .git in Workspace Mode) or
+//     with a base name matching one of `create_excluded_name_globs`
+//     (credential, database and environment files), or inside one of
+//     `create_excluded_dir_prefixes` (existing workspace directories the
+//     snapshot left out, e.g. an ignored build or environment directory).
+//     Policies without these fields decide exactly as v5;
 //   * appends every decision to an audit JSONL file AIDO reads afterwards.
 //
 // This is a policy layer inside the harness process, NOT a sandbox: Pi and
@@ -48,7 +56,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
-export const GUARD_VERSION = "aido-pi-guard.v5";
+export const GUARD_VERSION = "aido-pi-guard.v7";
 
 const PATH_READ_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const PATH_WRITE_TOOLS = new Set(["edit", "write"]);
@@ -103,7 +111,9 @@ export function relativeInside(root, canonical) {
 const IGNORED_NAMES = new Set(["__pycache__", ".pytest_cache"]);
 const IS_WINDOWS = process.platform === "win32";
 const fold = (p) => (IS_WINDOWS ? p.toLowerCase() : p);
-const underEntry = (rel, entry) => (entry.endsWith("/") ? rel.startsWith(entry) : rel === entry);
+const underEntry = (rel, entry) => (entry === "" ? true : entry.endsWith("/") ? rel.startsWith(entry) : rel === entry);
+// A simple glob (only * and ?) as a whole-string, case-insensitive regular expression.
+const globRegex = (glob) => new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i");
 const NODE_NAME = /^[A-Za-z_][A-Za-z0-9_]*(\[[A-Za-z0-9_.\-]+\])?$/;
 const NODE_PATH = /^[A-Za-z0-9_.\-\/]+$/;
 const DOTTED = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -117,12 +127,46 @@ export class Guard {
     this.editable = new Set(policy.editable_paths);
     this.createPaths = policy.create_paths || [];
     this.createProtected = new Set((policy.create_protected_paths || []).map(fold));
+    this.createExcludedDirs = new Set((policy.create_excluded_dir_names || []).map((n) => n.toLowerCase()));
+    this.createExcludedNames = (policy.create_excluded_name_globs || []).map(globRegex);
+    this.createAllowedSuffixes = (policy.create_allowed_template_suffixes || []).map((s) => s.toLowerCase());
+    this.createExcludedPrefixes = (policy.create_excluded_dir_prefixes || []).map(fold);
     this.commands = policy.commands || {};
+    // v7 (WS-A18): optional whole-computer READ access for read/ls only.
+    const ext = policy.external_read || null;
+    this.external = ext === null ? null : {
+      dirs: new Set((ext.excluded_dir_names || []).map((n) => n.toLowerCase())),
+      names: (ext.excluded_name_globs || []).map(globRegex),
+      templates: (ext.allowed_template_suffixes || []).map((s) => s.toLowerCase()),
+      denied: (ext.denied_prefixes || []).map((p) => canonicalize(p)).filter((p) => p !== null).map(fold),
+    };
     this.toolCalls = 0;
     this.commandRuns = 0;
     this.seq = 0;
     // toolCallId -> repo-relative path of an ALLOWED edit/write awaiting its result.
     this.pendingWrites = new Map();
+  }
+
+  // v7: why a read/ls OUTSIDE the workspace is refused, or null when the
+  // policy grants whole-computer read access and nothing excludes this path.
+  externalReadRefusal(toolName, canonical) {
+    if (this.external === null) return "path is outside the authorized workspace";
+    if (canonical === null || !fs.existsSync(canonical)) return "path is outside the workspace and does not exist";
+    if (toolName !== "read" && toolName !== "ls") return `${toolName} is limited to the workspace (outside it only read and ls)`;
+    const f = fold(canonical);
+    for (const d of this.external.denied) {
+      if (f === d || f.startsWith(d.endsWith(path.sep) ? d : d + path.sep)) return "path is in a protected location (credential store, browser profile or AIDO's home)";
+    }
+    const parts = canonical.split(/[\\/]+/).filter((x) => x.length > 0);
+    for (const part of parts.slice(0, -1)) {
+      if (this.external.dirs.has(part.toLowerCase())) return `path is under an excluded directory (${part})`;
+    }
+    const name = (parts[parts.length - 1] || "").toLowerCase();
+    if (this.external.dirs.has(name)) return `path is an excluded directory (${name})`;
+    if (!this.external.templates.some((s) => name.endsWith(s)) && this.external.names.some((re) => re.test(name))) {
+      return "path has an excluded name (credentials, keys, databases, environments)";
+    }
+    return null;
   }
 
   audit(record) {
@@ -147,8 +191,14 @@ export class Guard {
     }
     if (PATH_READ_TOOLS.has(toolName)) {
       const raw = input && typeof input.path === "string" && input.path.length > 0 ? input.path : ".";
-      const rel = relativeInside(this.root, resolveToolPath(raw, this.root));
-      if (rel === null) return block("path is outside the authorized workspace");
+      const canonical = resolveToolPath(raw, this.root);
+      const rel = relativeInside(this.root, canonical);
+      if (rel === null) {
+        const why = this.externalReadRefusal(toolName, canonical);
+        if (why !== null) return block(why);
+        this.audit({ ...base, decision: "allowed", path: canonical, external: true });
+        return undefined;
+      }
       if (toolName === "grep" && input && typeof input.glob === "string" && input.glob.includes("..")) {
         return block("grep glob may not contain '..'");
       }
@@ -170,7 +220,9 @@ export class Guard {
         return undefined;
       }
       const why = this.createPaths.some((e) => underEntry(rel, e))
-        ? `'${rel}' is an existing tracked file or a cache location; it is not editable and cannot be created over`
+        ? (this.excludedName(rel)
+          ? `'${rel}' is Git metadata or an excluded name (credentials, databases, environments); it cannot be changed or created`
+          : `'${rel}' is an existing tracked file or a cache location; it is not editable and cannot be created over`)
         : `'${rel}' is not one of the authorized editable files and not inside the authorized create scope`;
       return block(why, false, { path: rel });
     }
@@ -212,10 +264,24 @@ export class Guard {
     this.audit({ event: "write_result", tool: toolName, path: rel, tool_call_id: toolCallId, is_error: Boolean(isError), sha256, size });
   }
 
+  excludedName(rel) {
+    const parts = rel.split("/");
+    const name = parts[parts.length - 1].toLowerCase();
+    return parts.some((p) => this.createExcludedDirs.has(p.toLowerCase()))
+      || this.createExcludedPrefixes.some((d) => fold(rel).startsWith(d))
+      || (!this.createAllowedSuffixes.some((s) => name.endsWith(s)) && this.createExcludedNames.some((re) => re.test(name)));
+  }
+
   mayCreate(rel) {
     if (!this.createPaths.some((e) => underEntry(rel, e))) return false;
     if (this.createProtected.has(fold(rel))) return false;
     if (rel.endsWith(".pyc") || rel.split("/").some((p) => IGNORED_NAMES.has(p))) return false;
+    const parts = rel.split("/");
+    if (this.createExcludedPrefixes.some((d) => fold(rel).startsWith(d))) return false;
+    if (parts.slice(0, -1).some((p) => this.createExcludedDirs.has(p.toLowerCase()))) return false;
+    const name = parts[parts.length - 1].toLowerCase();
+    if (this.createExcludedDirs.has(name)) return false;
+    if (!this.createAllowedSuffixes.some((s) => name.endsWith(s)) && this.createExcludedNames.some((re) => re.test(name))) return false;
     return true;
   }
 
